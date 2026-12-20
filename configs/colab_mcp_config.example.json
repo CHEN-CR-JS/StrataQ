@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "google-colab": {
+      "serverUrl": "https://colaboratory.googleapis.com/mcp",
+      "headers": {
+        "Authorization": "Bearer ${COLAB_OAUTH_ACCESS_TOKEN}",
+        "x-goog-user-project": "${GOOGLE_CLOUD_QUOTA_PROJECT}"
+      }
+    }
+  }
+}

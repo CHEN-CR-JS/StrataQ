@@ -1,0 +1,99 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "strataq"
+version = "0.1.0"
+description = "StrataQ (Stratified QSA Evolving Tensor Memory) for Qwen/Qwen4-35B-A3B, clean-room MIT lineage from MemT-1.0 (arXiv:2610.26825v3)"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "Junshi Chen" }]
+keywords = ["strataq", "qwen4", "memt", "parametric-memory", "gated-deltanet", "moe", "colab", "ascend", "huawei-npu"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = []
+
+[project.optional-dependencies]
+torch = [
+    "torch>=2.6",
+    "transformers>=5.27.1",
+    "accelerate>=1.0",
+    "safetensors>=0.6",
+    "tiktoken>=0.8",
+]
+colab = [
+    "torch>=2.6",
+    "transformers>=5.27.1",
+    "accelerate>=1.0",
+    "safetensors>=0.6",
+    "tiktoken>=0.8",
+    "huggingface_hub>=0.32",
+    "hf-transfer>=0.1.9",
+    "bitsandbytes>=0.45",
+]
+sglang = [
+    "sglang>=1.0.0",
+]
+ascend = [
+    "torch>=2.6",
+    "torch-npu>=2.6.0",
+    "transformers>=5.27.1",
+    "accelerate>=1.0",
+    "safetensors>=0.6",
+    "tiktoken>=0.8",
+    "tilelang>=0.1.6",
+]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.8",
+    "mypy>=1.11",
+]
+
+[project.scripts]
+strataq = "strataq.cli:main"
+strataq-qwen4 = "strataq.cli:main"
+memt-qwen4 = "strataq.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["strataq*", "memt_qwen4*"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "UP", "B"]
+
+[tool.mypy]
+python_version = "3.11"
+mypy_path = "src"
+warn_unused_configs = true
+warn_return_any = true
+check_untyped_defs = true
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-ra"
+markers = [
+    "tier1: Feature coverage tests",
+    "tier2: Boundary and edge case tests",
+    "tier3: Cross-feature pairwise combination tests",
+    "tier4: Real-world workflow tests",
+    "torch: Tests requiring PyTorch runtime",
+    "transformers: Tests requiring Hugging Face transformers >= 5.27.1",
+]
