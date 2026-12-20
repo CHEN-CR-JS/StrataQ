@@ -81,9 +81,18 @@ tags:
 | `ctx_512k_l1_256k` | `512K` | `262,144` tok (`1,440.00 MiB`) | `131K` | `91.84 GiB` (`+56.50 GiB` / `11.30 GiB`/slot) | `735.50 ms` | `1,609.3 s` | `65.0%` | `0%` gain at `4×` slower wall time |
 | `ctx_1m_l1_512k` | `1M` | `524,288` tok (`2,864.00 MiB`) | `131K` | OOM at `94.94 / 94.97 GiB` (`batch=5`) | — | — | — | Auto-capped to `batch=1` after empirical `2.2×` slot calibration |
 
-*Sweep B (`100K–10M` L2 `verbatim` vs. `evolving` consolidation) is currently updating.*
+### 3. Host-RAM L2 Evolving Horizons Sweep (Sweep B — `BEAM-10M`, `lifecycle="evolving"`)
 
-### 3. General Capability Preservation & Throughput (FP8 Paired A/B)
+Measured on **`NVIDIA RTX PRO 6000 Blackwell 96GB`**, **`Qwen/Qwen4-35B-A3B-FP8`**, **`BEAM-10M` (`11.43M` raw tokens)**, with active GPU L1 fixed at **`313.59 MiB`** (`48.4 GiB` peak VRAM, `~242 ms` TTFT) across all 4 Host-RAM tiers:
+
+| L2 Horizon (`memory_profile`) | L2 Host-RAM Footprint | Protected Recent Pages | Thinned Pages (Saved) | Changelogs | `BEAM-10M` Judge | Notes |
+|---|---:|---:|---:|---:|---:|---|
+| `131K` (`compact`) | `10.01 GiB` | `222` | `44` (`-198.7 MiB`) | `8` | `60.0%` | Minimal Host-RAM footprint |
+| `250K` (`balanced`) | `10.51 GiB` | `411` | `46` (`-206.4 MiB`) | `8` | `60.0%` | Balanced Host-RAM footprint |
+| **`524K` (`pro` — Sweet Spot)** | **`11.30 GiB`** | **`860`** | **`25` (`-127.8 MiB`)** | **`8`** | **`70.0%`** | **Ties all-time `70.0%` SOTA & beats `#1` Hindsight (`64.1%`) by `+5.9%` even at `batch=5`** |
+| `1M` (`ultra`) | `13.15 GiB` | `1,708` | `27` (`-147.5 MiB`) | `8` | `60.0%` | Wider recent window adds RAM without accuracy gain |
+
+### 4. General Capability Preservation & Throughput (FP8 Paired A/B)
 
 - **Bit-exact identity when `memory_read=False`**: `first_16_token_ids` `100%` identical to bare `Qwen/Qwen4-35B-A3B-FP8`.
 - **Zero regression across 10 paired A/B suites**: `GPQA/ARC` `90% -> 90%`, `MMLU-Pro` `90% -> 100% (+10%)`, `AIME 2025` `40% -> 50% (+10%)`, `LiveCodeBench` `20% -> 40% (+20%)`, `IFEval` `40% -> 60% (+20%)`, `Terminal-Bench` `83.33% -> 83.33%`, `HLE/TheoremQA` `16.67% -> 33.33% (+16.66%)`, `AA-Omniscience` `16.67% -> 16.67%`, `CritPt` `0% -> 0%`, `SciCode` `0% -> 0%`.
@@ -118,7 +127,8 @@ python scripts/train_and_eval_strataq.py \
   --memory-profile auto \
   --l1-policy canonical_320mib
 
-# 5. Launch OpenAI-compatible + Universal Memory Sidecar Server
+# 5. Launch OpenAI-compatible Server + Universal Memory Sidecar
+#    (OpenAI-compatible HTTP proxy allowing StrataQ to act as a drop-in memory plugin for GPT / Claude / DeepSeek / Gemini)
 python scripts/serve_strataq_openai.py \
   --config configs/qwen4_35b_a3b_fp8_strataq.json \
   --weights-dir /path/to/Qwen4-35B-A3B-FP8 \

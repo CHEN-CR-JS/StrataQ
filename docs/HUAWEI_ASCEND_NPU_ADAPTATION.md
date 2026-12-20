@@ -22,7 +22,7 @@ Clean-room **MIT** Huawei Ascend NPU (`Ascend 910B`, `Ascend 910C`, `Ascend 950`
 5. **Zero-AICPU 10-Layer QSA `FIA` Attention (`npu_fused_infer_attention_score`)**:
    - Eliminates `Qwen4MoeTextQSAIndexer`'s `65,536` `-1` sentinel padding + `torch.searchsorted` AICPU fallback, replacing it with DaVinci Vector `topk` stride-4 gather + `torch_npu.npu_fused_infer_attention_score` (`BNSD` GQA `16:2`).
 6. **Double-Buffered Secondary-Stream Host-DDR $\to$ HBM PLE Prefetching**:
-   - Keeps Qwen4's `20.48B` Layer-1 `ple_embedding` + `ngram` table strictly in NUMA-pinned Host DDR (`Standing Guardrail #4`) while prefetching `< 32 KB/tok` on a secondary NPU stream (`torch.npu.Stream`) right at `embed_tokens`, hiding 100% of PCIe/HCCS H2D latency behind Layer 0!
+   - Keeps Qwen4's `20.48B` Layer-1 `ple_embedding` + `ngram` table strictly in NUMA-pinned Host DDR (CPU-resident PLE policy) while prefetching `< 32 KB/tok` on a secondary NPU stream (`torch.npu.Stream`) right at `embed_tokens`, hiding 100% of PCIe/HCCS H2D latency behind Layer 0!
 7. **`AscendACLGraphDecodeRunner` (`torch.npu.NPUGraph`)**:
    - Captures all 40 layers of `seq_len == 1` decode into static HBM buffers and replays in a single `graph.replay()` call.
 

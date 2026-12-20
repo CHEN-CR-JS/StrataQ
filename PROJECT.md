@@ -1,6 +1,6 @@
 # Project: StrataQ — Stratified QSA Evolving Tensor Memory for `Qwen/Qwen4-35B-A3B`
 
-> **Authoritative Architecture Specification** — Independent clean-room **MIT** architecture (**StrataQ**, package `strataq`, GitHub repository `CHEN-CR-JS/StrataQ`) targeting **`Qwen/Qwen4-35B-A3B`** and **`Qwen/Qwen4-35B-A3B-FP8`** with Google Colab GPU orchestration (Method 2A), Huawei Ascend DaVinci NPU co-design, and 30 TB Google Drive storage. Explicitly credits the foundational **MemT-1.0** parametric memory specification ([`arXiv:2610.26825v3`](https://arxiv.org/abs/2610.26825), [`MemTensor/MemT-1.0`](https://github.com/MemTensor/MemT-1.0)) while maintaining full backward-compatibility shims (`memt_qwen4`, `memt-qwen4`, and legacy `memt-*` `.safetensors` wire formats).
+> **Authoritative Architecture Specification** — Independent clean-room **MIT** architecture (**StrataQ**, package `strataq`, GitHub repository `CHEN-CR-JS/StrataQ`) targeting **`Qwen/Qwen4-35B-A3B`** and **`Qwen/Qwen4-35B-A3B-FP8`** with Google Colab GPU orchestration, Huawei Ascend DaVinci NPU co-design, and configurable cloud/Google Drive asset staging. Explicitly credits the foundational **MemT-1.0** parametric memory specification ([`arXiv:2610.26825v3`](https://arxiv.org/abs/2610.26825), [`MemTensor/MemT-1.0`](https://github.com/MemTensor/MemT-1.0)) while maintaining full backward-compatibility shims (`memt_qwen4`, `memt-qwen4`, and legacy `memt-*` `.safetensors` wire formats).
 
 ---
 
@@ -13,15 +13,15 @@
   1. **Lightweight Native QSA Calibration Adapter (`StrataQAdapterStack`, `best_strataq_adapter.safetensors`)**: Zero-initialized trainable overlay across all **10 QSA (`indexed_attention`) layers** (`{3, 7, 11, 15, 19, 23, 27, 31, 35, 39}`) with **`20,321,460` trainable parameters (~38.8 MiB BF16)** (`group_salience_scorer`, `indexer_q_adapter`, `readout_adapter`), keeping 100% of frozen backbone weights untouched.
   2. **Bounded L1/L2 Pure-Tensor Memory Hierarchy (`StrataQSessionState`, `StrataQL2PageBank`)**: `<= 320 MiB` active L1 state (salience-tiered Asym-INT4 core + KIVI INT2 background) backed by a pure-tensor L2 QSA page bank (`StrataQL2Page` strictly stores numeric tensors — zero `.text` or `.token_ids`).
   3. **Plan C Dual-Stage Version-Aware Evolving Memory (`lifecycle="evolving"`)**: Real-time **Stage A** (`< 2 ms`) pure-tensor anchor thinning keeping the newest cluster version untouched as full-detail `HEAD` while compacting superseded pages to high-salience 4-token groups, plus idle-time **Stage B** pure-tensor `Changelog` delta merge (`compact_evolving_clusters_idle`) co-loaded with `HEAD`.
-  4. **Verified Real-Hardware Results**: Dual-precision (`FP8` & `BF16`) **`BEAM-10M` `70.0%` SOTA**, **Artificial Analysis `14/14` zero capability regression**, **`TurboDecodeEngine`**, `StrataQSmartMemoryRouter`, and **Huawei Ascend DaVinci NPU** co-design (`src/strataq/ascend/`).
+  4. **Verified Real-Hardware Results**: Dual-precision (`FP8` & `BF16`) **`BEAM-10M` `70.0%` SOTA** (including Blackwell 96GB Sweep B `524K pro` `lifecycle="evolving"` = `70.0%`), paired A/B general capability preservation (`0` regression), **`TurboDecodeEngine`**, `StrataQSmartMemoryRouter`, and **Huawei Ascend DaVinci NPU** co-design (`src/strataq/ascend/`).
 - **Classic GDN-2 Parametric Memory Block & Hook Geometry (`src/strataq/backbone/`, `src/strataq/memory/block.py`)**:
   - Inside all **10 QSA layers** (`{3, 7, 11, 15, 19, 23, 27, 31, 35, 39}`), `attn_hyper_connection` mixes the 4 HC streams (`hc_count=4`) to a single `(B, T, 2048)` hidden state entering `self_attn`, which emits sigmoid-gated `(B, T, 4096)` immediately before `o_proj(4096 -> 2048)`.
   - `Qwen4MemoryBlock` (`450,931,360` trainable params ≈ ~902 MB BF16 adapter, **40 MiB** FP32 dynamic state `[1, 16, 256, 256] × 10`) attaches in parallel post-`attn_hyper_connection` / pre-`o_proj` with `SoftCapSiLU(τ=2.0)` gating while keeping all ~56B backbone weights frozen.
 - **Full Wire-Format & Package Backward Compatibility**:
-  - Primary package `src/strataq/` (`strataq`, CLI `strataq` / `strataq-qwen4`) plus thin zero-bloat shim `src/memt_qwen4/` (`memt_qwen4`, CLI `memt-qwen4`) re-exporting exact object-identical classes and functions.
+  - Primary package `src/strataq/` (`strataq`, CLI `strataq` / `strataq-qwen4`) plus thin compatibility shim `src/memt_qwen4/` (`memt_qwen4`, CLI `memt-qwen4`) re-exporting exact object-identical classes and functions.
   - Writers emit canonical `strataq-*` formats (`strataq-v1-adapter`, `strataq-memory-v3`, `strataq-adapter-v1`, `strataq-memory-v1`, `strataq-memory-v2`, `strataq-factual-lora-v1`, `strataq-overrefusal-patch-v1`) while all loaders transparently accept both `strataq-*` and legacy `memt-*` checkpoints and `self_attn.(?:strataq|memt).` tensor keys.
-- **Autonomous Google Colab GPU Ops (Method 2A) & 30 TB Drive Asset Store**:
-  - **Method 2A**: Local Desktop Antigravity (0.00 GPU CU during coding) + **Colab Hosted MCP** (`serverUrl: "https://colaboratory.googleapis.com/mcp"`) / **`google-colab-cli`** (`colaboratory` OAuth scope + GCP `colaboratory.googleapis.com` API), featuring 300s-safe async launch/poll (`launch_async_job` / `poll_async_job`), double-layer GPU teardown (inner `drive.flush_and_unmount()` + `runtime.unassign()` in `finally:` PLUS outer `delete_runtime`), and 4 visual fallback `.ipynb` notebooks.
+- **Google Colab GPU Orchestration & Configurable Cloud Storage**:
+  - **Headless Colab MCP / CLI & Notebooks**: Supports **Colab Hosted MCP** (`serverUrl: "https://colaboratory.googleapis.com/mcp"`) and **`google-colab-cli`** (`colaboratory` OAuth scope + GCP `colaboratory.googleapis.com` API) with 300s-safe async launch/poll (`launch_async_job` / `poll_async_job`), two-layer GPU cleanup (inner `drive.flush_and_unmount()` + `runtime.unassign()` in `finally:` plus outer `delete_runtime`), and 4 turnkey `.ipynb` notebooks.
   - **Google Drive Project Folders (configurable via `STRATAQ_DRIVE_FOLDER_ID` / `STRATAQ_COLAB_NOTEBOOKS_FOLDER_ID`)**:
     - Project artifact folder `StrataQ`: `YOUR_STRATAQ_DRIVE_FOLDER_ID` (10 canonical subdirs: `weights/`, `checkpoints/`, `datasets/`, `hf_cache/`, `wheels/`, `logs/`, `eval_reports/`, `snapshots/`, `benchmarks/`, `workspace_mirror/`).
     - `Colab Notebooks` folder: `YOUR_COLAB_NOTEBOOKS_FOLDER_ID` (`application/vnd.google.colaboratory`).
@@ -68,7 +68,7 @@ CHEN-CR-JS/StrataQ/  (Project: StrataQ)
 │   ├── qwen4_tiny_synthetic_strataq.json           # ~5M-param synthetic Qwen4 config for zero-CU testing
 │   ├── qwen4_*_memt*.json                          # Backward-compatible legacy configs (strictly validated)
 │   └── colab_mcp_config.example.json               # Hosted Colab MCP https://colaboratory.googleapis.com/mcp template
-├── src/strataq/                                    # Primary package (`src/memt_qwen4/` provides thin zero-bloat re-export shim)
+├── src/strataq/                                    # Primary package (`src/memt_qwen4/` provides thin compatibility shim)
 │   ├── __init__.py                                 # Public package exports (`StrataQ*` + legacy `MemT*` aliases) & version
 │   ├── __main__.py                                 # `python -m strataq`
 │   ├── cli.py                                      # Unified CLI (`strataq`, `strataq-qwen4`, legacy `memt-qwen4`)
@@ -122,18 +122,17 @@ CHEN-CR-JS/StrataQ/  (Project: StrataQ)
 │   │   └── runner.py                               # Unified evaluation & efficiency profiler
 │   └── colab/
 │       ├── controller.py                           # Single-cell subprocess runner, watchdogs, Drive flush, runtime.unassign()
-│       ├── headless_runner.py                      # Method 2A Colab MCP 300s-safe async launcher/poller + outer delete_runtime + validate_handoff_kit
+│       ├── headless_runner.py                      # Colab MCP 300s-safe async launcher/poller + outer delete_runtime + validate_handoff_kit
 │       ├── benchmark.py                            # Drive FUSE vs Drive API vs GitHub vs HF Hub transfer benchmark
 │       ├── drive_sync.py                           # Dual-folder Google Drive sync (`YOUR_STRATAQ_DRIVE_FOLDER_ID` & `YOUR_COLAB_NOTEBOOKS_FOLDER_ID`)
 │       └── notebook_builder.py                     # Deterministic nbformat v4.5 notebook generator & AST safety validator
 ├── docs/
-│   ├── COLAB_AUTO_SETUP.md                         # Method 2A Local Desktop Antigravity + Colab MCP & agy guide
+│   ├── COLAB_AUTO_SETUP.md                         # Google Colab Notebooks, CLI & Hosted MCP guide
 │   └── HUAWEI_ASCEND_NPU_ADAPTATION.md             # Huawei Ascend DaVinci NPU co-design & roofline guide
 ├── .agents/
-│   ├── rules/AGENTS.md                             # Standing workspace guardrails (never placed at repo root!)
-│   └── skills/colab-autonomous-gpu/                # Checked-in Antigravity project skill + live GPU hardware runbook
+│   └── skills/colab-autonomous-gpu/                # Colab GPU orchestration reference & live hardware runbook
 ├── notebooks/                                      # Deterministic nbformat v4.5 notebooks (rebuilt via `build_all_notebooks`)
-│   ├── 00_infra_benchmark.ipynb                    # <0.01 CU Colab CPU transfer-speed & VM probe
+│   ├── 00_infra_benchmark.ipynb                    # Colab CPU transfer-speed & VM probe
 │   ├── 01_verify_and_smoke_test.ipynb              # PyTorch + synthetic Qwen4 + live Qwen4 config verification
 │   ├── 02_train_strataq_qwen4.ipynb                # Auto-SKU GPU training + Drive checkpoints + auto-unassign
 │   └── 03_eval_strataq_qwen4.ipynb                 # Evaluation + snapshot test + report upload + auto-unassign
@@ -144,7 +143,7 @@ CHEN-CR-JS/StrataQ/  (Project: StrataQ)
 │   ├── run_route_b_cpu_harness.py                  # Route B paired A/B client harness (`RemoteStrataQClient`)
 │   ├── ascend_bootstrap_and_serve.sh               # Huawei Ascend NPU bootstrap & server launcher
 │   ├── colab_bootstrap.sh                          # Colab-native uv bootstrapper (preserves preinstalled CUDA torch by default)
-│   └── colab_headless_run.py                       # Headless CLI runner & Method 2A `validate-kit` verifier
+│   └── colab_headless_run.py                       # Headless Colab CLI runner & `validate-kit` verifier
 └── tests/
     ├── test_strataq_v2_and_datasets.py             # StrataQ v2 + dataset unit checks
     ├── test_strataq_v2_torch.py                    # PyTorch dual-tier Hopfield checks
@@ -177,7 +176,7 @@ CHEN-CR-JS/StrataQ/  (Project: StrataQ)
 | F15 | Unified CLI & Documentation | `python -m strataq` / `strataq` / `strataq-qwen4` (+ legacy `memt-qwen4` alias) and complete clean-room MIT docs. | VERIFIED |
 | F16 | Drive ↔ GitHub ↔ HF Transfer Speed Benchmark Framework | `<0.01 CU` CPU transfer microbenchmark & storage-split recommender (`strataq.colab.benchmark`). | VERIFIED |
 | F17 | Double-Layer Quota-Safe Colab Controller & 300s-Safe Headless MCP Runner | `strataq.colab.{controller,headless_runner}`: detached async launch/poll (`< 300s`), inner `drive.flush_and_unmount()` + `runtime.unassign()`, outer `delete_runtime`, and `PYTEST_CURRENT_TEST` self-unassign guard. | VERIFIED |
-| F18 | Dual-Folder Drive Sync, Turnkey Notebooks & Method 2A Handoff Kit | `strataq.colab.{drive_sync,notebook_builder}`, `scripts/{colab_bootstrap.sh,colab_headless_run.py}`, 4 deterministic notebooks (`00..03`), `docs/COLAB_AUTO_SETUP.md`, `.agents/skills/colab-autonomous-gpu/SKILL.md`, `configs/colab_mcp_config.example.json`. | VERIFIED |
+| F18 | Dual-Folder Drive Sync, Turnkey Notebooks & Colab Automation Kit | `strataq.colab.{drive_sync,notebook_builder}`, `scripts/{colab_bootstrap.sh,colab_headless_run.py}`, 4 deterministic notebooks (`00..03`), `docs/COLAB_AUTO_SETUP.md`, `.agents/skills/colab-autonomous-gpu/SKILL.md`, `configs/colab_mcp_config.example.json`. | VERIFIED |
 | F19 | Plan C Dual-Stage Version-Aware Evolving Memory (`lifecycle="evolving"`) | `StrataQL2PageBank` + `EvolvingConsolidationConfig`: Stage A real-time (`< 2 ms`) pure-tensor anchor thinning keeping `HEAD` full-detail + Stage B idle pure-tensor `Changelog` delta merge (`compact_evolving_clusters_idle`) wired into CLI eval and OpenAI server daemon. | VERIFIED |
 
 ---
@@ -203,14 +202,14 @@ CHEN-CR-JS/StrataQ/  (Project: StrataQ)
 ### 3. Unified CLI (`python -m strataq` / `strataq` / `strataq-qwen4` / legacy `memt-qwen4`)
 Subcommands: `validate-config`, `plan-resources`, `plan-ascend`, `prepare-data`, `train`, `eval`, `inspect-snapshot`, `benchmark-transfer`, `analyze-benchmark`, `build-notebooks`, `sync-drive`.
 
-### 4. Colab Quota-Safe Controller, Method 2A Headless Runner & Notebooks (`strataq.colab`)
+### 4. Colab Quota-Safe Controller, Headless MCP/CLI Runner & Notebooks (`strataq.colab`)
 - Configurable constants: `DEFAULT_DRIVE_PROJECT_FOLDER_ID = os.environ.get("STRATAQ_DRIVE_FOLDER_ID", "YOUR_STRATAQ_DRIVE_FOLDER_ID")`, `DEFAULT_COLAB_NOTEBOOKS_FOLDER_ID = os.environ.get("STRATAQ_COLAB_NOTEBOOKS_FOLDER_ID", "YOUR_COLAB_NOTEBOOKS_FOLDER_ID")`, `COLAB_NOTEBOOK_MIME_TYPE = "application/vnd.google.colaboratory"`, `COLAB_MCP_ENDPOINT = "https://colaboratory.googleapis.com/mcp"`, `MCP_EXECUTE_CODE_TIMEOUT_SECONDS = 300`.
 - Locked notebooks (`REQUIRED_NOTEBOOK_NAMES` & `NOTEBOOK_FILENAMES`): `00_infra_benchmark.ipynb`, `01_verify_and_smoke_test.ipynb`, `02_train_strataq_qwen4.ipynb`, `03_eval_strataq_qwen4.ipynb`.
 - `validate_handoff_kit(repo_root)` audits `docs/COLAB_AUTO_SETUP.md`, `.agents/skills/colab-autonomous-gpu/SKILL.md`, `configs/colab_mcp_config.example.json` (`serverUrl`), `scripts/colab_headless_run.py`, all 4 notebooks, and rejects root `AGENTS.md` / `GEMINI.md`.
 
 ### 5. Canonical Build / Lint / Test Commands
 - Syntax check: `PYTHONPATH=src python -m compileall -q src scripts tests`
-- Handoff kit check: `python scripts/colab_headless_run.py validate-kit`
+- Colab automation kit check: `python scripts/colab_headless_run.py validate-kit`
 - Config check: `PYTHONPATH=src python -m strataq validate-config --config configs/qwen4_35b_a3b_strataq.json --strict`
 - Lint & typecheck: `ruff check src scripts tests` & `mypy --ignore-missing-imports src/strataq`
 - Tests: `PYTHONPATH=src pytest -q tests/unit` & `PYTHONPATH=src pytest -q tests/e2e`
@@ -219,7 +218,7 @@ Subcommands: `validate-config`, `plan-resources`, `plan-ascend`, `prepare-data`,
 
 ## Known Environment & Architectural Constraints
 
-1. **Zero-Bloat Local Host**: Never install heavy ML stacks (`torch`, `transformers`, `bitsandbytes`) or download model weights/checkpoints locally; keep all non-PyTorch `strataq` modules pure Python 3.11+ stdlib with lazy ML imports.
+1. **Lightweight Pure-Python Core**: Keep all non-PyTorch `strataq` modules pure Python 3.11+ stdlib with lazy ML imports so CLI tools, planners, and unit tests run without requiring local GPU stacks or downloaded backbone weights.
 2. **`Qwen4MoeTextConfig` Default Trap**: Always load/validate explicit `Qwen/Qwen4-35B-A3B` release values (upstream defaults differ).
 3. **`layer_types` Remapping**: Accept both `"full_attention"` and `"indexed_attention"`.
 4. **No FlashAttention-2**: Always enforce `attn_implementation="sdpa"` or `"eager"`.

@@ -1,5 +1,6 @@
 # Internal agent orchestration & temporary workspace artifacts (NEVER push to GitHub)
 .agents/teamwork/
+.agents/rules/
 !.agents/skills/
 !.agents/skills/**
 

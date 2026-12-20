@@ -42,7 +42,7 @@ TurboDecodeEngine + StrataQSmartMemoryRouter  ──►  Bit-Exact Bare Output w
 1. **Lightweight QSA Calibration Adapter (`38.77 MiB`)**: `best_strataq_adapter.safetensors` contains `20,321,460` zero-initialized BF16 parameters attached strictly to Qwen4's **10 QSA (`indexed_attention`) layers** (`{3, 7, 11, 15, 19, 23, 27, 31, 35, 39}`). Frozen backbone weights are untouched, and disabling memory read yields bit-exact identical token generation.
 2. **Bounded GPU L1 Active State (`<= 320 MiB`)**: By default (`canonical_320mib`), active GPU L1 stays fixed at **`54,784` tokens (`313.59 MiB` compressed)** via salience-tiered Asym-INT4 + KIVI INT2 quantization. Live GPU sweeps confirm that expanding L1 beyond `320 MiB` dilutes attention and hurts latency without improving accuracy.
 3. **Pure-Tensor Host-RAM L2 Page Bank & Evolving Consolidation**: Long histories live in a strictly numeric Host-RAM tensor bank (zero raw strings, zero token IDs). Under `lifecycle="evolving"`, new updates remain full-detail `HEAD`, superseded pages are thinned in `< 2 ms` (Stage A), and idle Stage B compaction folds evolution deltas into a compact pure-tensor `Changelog`.
-4. **Decoupled Two-Axis Auto-Profiling & Multi-Backend Serving**: `strataq auto-profile` scales Host-RAM L2 purely from available system RAM while keeping GPU L1 decoupled to GPU VRAM and context window. Includes `TurboDecodeEngine`, `StrataQSmartMemoryRouter`, an OpenAI-compatible + Universal Memory Sidecar server, `SGLang` adapter contract, and Huawei Ascend DaVinci NPU co-design.
+4. **Decoupled Two-Axis Auto-Profiling & Universal Memory Sidecar**: `strataq auto-profile` scales Host-RAM L2 purely from available system RAM while keeping GPU L1 decoupled to GPU VRAM and context window. Includes `TurboDecodeEngine`, `StrataQSmartMemoryRouter`, `SGLang` adapter contract, Huawei Ascend DaVinci NPU co-design, and an OpenAI-compatible server that can also run as a **Universal Memory Sidecar** — an OpenAI-compatible HTTP proxy that lets StrataQ serve as a drop-in long-term memory plugin for external models such as GPT, Claude, DeepSeek, or Gemini.
 
 ---
 
@@ -76,9 +76,20 @@ Measured live on **`NVIDIA RTX PRO 6000 Blackwell (96 GB VRAM)`**, **`Qwen/Qwen4
 | `ctx_512k_l1_256k` | `512K` | `262,144` tok (`1,440.00 MiB`) | `131K` | `91.84 GiB` (`+56.50 GiB` / `11.30 GiB`/slot) | `735.50 ms` | `1,609.3 s` | `65.0%` | `0%` gain at **`4×` slower** wall time & `91.84 GiB` VRAM |
 | `ctx_1m_l1_512k` | `1M` | `524,288` tok (`2,864.00 MiB`) | `131K` | OOM at `94.94 / 94.97 GiB` (`batch=5`) | — | — | — | Auto-capped to `batch=1` after empirical `2.2×` slot calibration |
 
-> **Key Finding**: Scaling GPU L1 beyond **`54,784` tokens (`313.59 MiB <= 320 MiB`)** slows execution up to `4×`, consumes up to `+56.5 GiB` extra VRAM, and either reduces accuracy (`-10%`) or gives `0%` gain. *Sweep B (rolling-horizon L2 `verbatim` vs. `evolving` consolidation across `100K–10M` tokens) is currently running and will be added once verified.*
+> **Key Finding**: Scaling GPU L1 beyond **`54,784` tokens (`313.59 MiB <= 320 MiB`)** slows execution up to `4×`, consumes up to `+56.5 GiB` extra VRAM, and either reduces accuracy (`-10%`) or gives `0%` gain.
 
-### 3. General Capability Preservation & Throughput (`Blackwell 96GB`, FP8)
+### 3. Host-RAM L2 Evolving Horizons Sweep (Sweep B — `BEAM-10M`, `lifecycle="evolving"`)
+
+Measured live on **`NVIDIA RTX PRO 6000 Blackwell (96 GB VRAM)`**, **`Qwen/Qwen4-35B-A3B-FP8`**, **`BEAM-10M` (`11.43M` raw tokens)**, with active GPU L1 held strictly constant at **`313.59 MiB`** (`48.4 GiB` peak VRAM, `~242 ms` TTFT) across all 4 Host-RAM tiers:
+
+| L2 Horizon (`memory_profile`) | L2 Host-RAM Footprint | Protected Recent Pages | Thinned Pages (Saved) | Changelogs | `BEAM-10M` Judge | Notes |
+|---|---:|---:|---:|---:|---:|---|
+| `131K` (`compact`) | `10.01 GiB` | `222` | `44` (`-198.7 MiB`) | `8` | `60.0%` | Minimal Host-RAM footprint |
+| `250K` (`balanced`) | `10.51 GiB` | `411` | `46` (`-206.4 MiB`) | `8` | `60.0%` | Balanced Host-RAM footprint |
+| **`524K` (`pro` — Sweet Spot)** | **`11.30 GiB`** | **`860`** | **`25` (`-127.8 MiB`)** | **`8`** | **`70.0%`** | **Ties all-time `70.0%` SOTA & beats `#1` Hindsight (`64.1%`) by `+5.9%` even at `batch=5`** |
+| `1M` (`ultra`) | `13.15 GiB` | `1,708` | `27` (`-147.5 MiB`) | `8` | `60.0%` | Wider recent window (`1M`) adds extra RAM without accuracy gain |
+
+### 4. General Capability Preservation & Throughput (`Blackwell 96GB`, FP8)
 
 - **Bit-Exact Bypass (`memory_read=False`)**: `100%` identical `first_16_token_ids` compared to bare `Qwen/Qwen4-35B-A3B-FP8`.
 - **Zero Capability Regression (Paired A/B — `qwen4-bare` vs. `StrataQ Active`)**:
@@ -95,7 +106,7 @@ Measured live on **`NVIDIA RTX PRO 6000 Blackwell (96 GB VRAM)`**, **`Qwen/Qwen4
   - Single-stream decode: **`23.45 tok/s`** bare vs. **`22.12 tok/s` (`94.3%`)** with active 59K memory state (**`74.3 ms` TTFT**).
   - Batched aggregate decode: **`712.8 tok/s`** (`batch=32`) and **`1,126.3 tok/s`** (`batch=64`).
 
-### 4. Decoupled Two-Axis Auto-Profile (`strataq auto-profile`)
+### 5. Decoupled Two-Axis Auto-Profile (`strataq auto-profile`)
 
 Host-RAM L2 capacity and GPU-VRAM L1 capacity are configured along **strictly independent axes**:
 
@@ -196,7 +207,7 @@ python scripts/serve_strataq_openai.py \
   --host 0.0.0.0 --port 8000
 ```
 
-Query the server from any OpenAI-compatible client (supports same-GPU switching between `qwen4-strataq-active`, `qwen4-strataq-off`, `qwen4-bare`, and `strataq-sidecar`):
+Query the server from any OpenAI-compatible client (supports same-GPU switching between `qwen4-strataq-active`, `qwen4-strataq-off`, `qwen4-bare`, and `strataq-sidecar` — an OpenAI-compatible HTTP proxy that lets StrataQ act as a drop-in memory plugin for GPT, Claude, DeepSeek, or Gemini):
 
 ```python
 import json, pathlib, urllib.request

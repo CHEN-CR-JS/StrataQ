@@ -42,7 +42,7 @@ TurboDecodeEngine + StrataQSmartMemoryRouter  ──►  关闭记忆时输出�
 1. **轻量级 QSA 校准适配器（`38.77 MiB`）**：`best_strataq_adapter.safetensors` 仅含 `20,321,460` 个零初始化 BF16 参数，精准附着于 Qwen4 的 **10 个 QSA（`indexed_attention`）层**（`{3, 7, 11, 15, 19, 23, 27, 31, 35, 39}`）；基座权重 100% 冻结，关闭记忆读取时输出与裸基座比特级一致。
 2. **恒定 `<= 320 MiB` GPU L1 活跃记忆**：默认策略（`canonical_320mib`）通过显著度分层 Asym-INT4 与 KIVI INT2，将活跃 GPU L1 恒定控制在 **`54,784` Tokens（`313.59 MiB` 压缩态）**。实机消融证明，盲目扩大 GPU L1 不仅导致显存暴涨与延迟翻倍，还会因注意力稀释拉低准确率。
 3. **纯张量主机内存 L2 页库与演化整合**：L2 页库严格只存数值张量，绝不存储原始文本或 Token ID。启用 `lifecycle="evolving"` 后，实时 `< 2 ms` Stage A 锚点精简保留完整 `HEAD` 最新状态，后台 Stage B 纯张量 `Changelog` 合并保留历史变更脉络。
-4. **双轴解耦硬件自适应与多后端支持**：`strataq auto-profile` 将主机内存（决定 L2）与 GPU 显存/上下文窗口（决定 L1）严格解耦；内置 `TurboDecodeEngine`、`StrataQSmartMemoryRouter`、OpenAI 兼容 + 通用记忆 Sidecar 服务、`SGLang` 适配契约及华为昇腾达芬奇 NPU 协同设计方案。
+4. **双轴解耦硬件自适应与 Sidecar 旁路记忆代理**：`strataq auto-profile` 将主机内存（决定 L2）与 GPU 显存/上下文窗口（决定 L1）严格解耦；内置 `TurboDecodeEngine`、`StrataQSmartMemoryRouter`、`SGLang` 适配契约与华为昇腾达芬奇 NPU 协同设计方案，同时提供 OpenAI 兼容服务端与 **Sidecar 旁路记忆代理**（一个兼容 OpenAI 协议的 HTTP 代理层，让 StrataQ 作为即插即用的长期记忆插件，为 GPT、Claude、DeepSeek、Gemini 等外部大模型挂载记忆能力）。
 
 ---
 
@@ -76,9 +76,20 @@ TurboDecodeEngine + StrataQSmartMemoryRouter  ──►  关闭记忆时输出�
 | `ctx_512k_l1_256k` | `512K` | `262,144` tok (`1,440.00 MiB`) | `131K` | `91.84 GiB` (`+56.50 GiB` / `11.30 GiB`/槽) | `735.50 ms` | `1,609.3 s` | `65.0%` | 耗时慢 **`4×`**、显存占 `91.84 GiB`，得分 `0%` 增益 |
 | `ctx_1m_l1_512k` | `1M` | `524,288` tok (`2,864.00 MiB`) | `131K` | `batch=5` 触发 OOM (`94.94 / 94.97 GiB`) | — | — | — | 经 `2.2×` 实测单槽显存校准后自动限流至 `batch=1` |
 
-> **核心结论**：将 GPU L1 扩展至 **`54,784` Tokens（`313.59 MiB <= 320 MiB`）** 以上只会带来最高 `4×` 的延迟惩罚与 `+56.5 GiB` 显存开销，且精度下降或零提升。*Sweep B（`100K–10M` 视界下 L2 `verbatim` 与 `evolving` 演化策略对比）正在评测更新中。*
+> **核心结论**：将 GPU L1 扩展至 **`54,784` Tokens（`313.59 MiB <= 320 MiB`）** 以上只会带来最高 `4×` 的延迟惩罚与 `+56.5 GiB` 显存开销，且精度下降或零提升。
 
-### 3. 通用能力无损保持与推理吞吐（`Blackwell 96GB`, FP8）
+### 3. 主机内存 L2 演化视界实机扫描（Sweep B — `BEAM-10M`，`lifecycle="evolving"`）
+
+实测环境：**`NVIDIA RTX PRO 6000 Blackwell (96 GB VRAM)`**，**`Qwen/Qwen4-35B-A3B-FP8`**，**`BEAM-10M`（`11.43M` 原始 Token）**；4 个主机内存挡位下 GPU L1 均严格固定为 **`313.59 MiB`**（峰值显存 `48.4 GiB`，TTFT `~242 ms`）：
+
+| L2 演化视界（`memory_profile`） | L2 主机内存占用 | 受保护近期页 | 精简页数（节省） | Changelog 数量 | `BEAM-10M` 得分 | 结论 |
+|---|---:|---:|---:|---:|---:|---|
+| `131K`（`compact`） | `10.01 GiB` | `222` | `44`（`-198.7 MiB`） | `8` | `60.0%` | 低内存起步档 |
+| `250K`（`balanced`） | `10.51 GiB` | `411` | `46`（`-206.4 MiB`） | `8` | `60.0%` | 均衡内存档 |
+| **`524K`（`pro` — 甜点最优档）** | **`11.30 GiB`** | **`860`** | **`25`（`-127.8 MiB`）** | **`8`** | **`70.0%`** | **追平历史最高 `70.0%` SOTA，在 `batch=5` 下依然领先 `#1` Hindsight（`64.1%`）`+5.9%`** |
+| `1M`（`ultra`） | `13.15 GiB` | `1,708` | `27`（`-147.5 MiB`） | `8` | `60.0%` | 更大近期窗口（`1M`）额外占用主机内存但未进一步提分 |
+
+### 4. 通用能力无损保持与推理吞吐（`Blackwell 96GB`, FP8）
 
 - **关闭记忆比特级一致**：`memory_read=False` 时 `first_16_token_ids` 与裸 `Qwen/Qwen4-35B-A3B-FP8` **100% 相同**。
 - **配对 A/B 能力零回退（`qwen4-bare` vs. `StrataQ Active`）**：
@@ -95,7 +106,7 @@ TurboDecodeEngine + StrataQSmartMemoryRouter  ──►  关闭记忆时输出�
   - 单路解码：裸模型 **`23.45 tok/s`** vs. 挂接 59K 活跃记忆 **`22.12 tok/s`（保持 `94.3%` 速度，TTFT `74.3 ms`）**。
   - 批处理总吞吐：`batch=32` 达 **`712.8 tok/s`**，`batch=64` 达 **`1,126.3 tok/s`**。
 
-### 4. 双轴解耦硬件自适应挡位（`strataq auto-profile`）
+### 5. 双轴解耦硬件自适应挡位（`strataq auto-profile`）
 
 主机内存（决定 L2 页库规模）与 GPU 显存/上下文窗口（决定 L1 活跃预算）**严格解耦**：
 
@@ -196,7 +207,7 @@ python scripts/serve_strataq_openai.py \
   --host 0.0.0.0 --port 8000
 ```
 
-通过标准 HTTP / OpenAI 接口写入记忆并查询（同一张 GPU 上支持实时切换 `qwen4-strataq-active`、`qwen4-strataq-off`、`qwen4-bare` 与 `strataq-sidecar`）：
+通过标准 HTTP / OpenAI 接口写入记忆并查询（同一张 GPU 上支持实时切换 `qwen4-strataq-active`、`qwen4-strataq-off`、`qwen4-bare` 与 **Sidecar 旁路记忆代理** `strataq-sidecar`——即兼容 OpenAI 协议的 HTTP 代理层，可将 StrataQ 作为即插即用的长期记忆插件挂载到 GPT / Claude / DeepSeek / Gemini）：
 
 ```python
 import json, pathlib, urllib.request
