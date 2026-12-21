@@ -104,13 +104,18 @@ __all__ = [
     "build_neon_audit_packets_for_book",
     "build_novel_causal_judge_prompt",
     "classify_length_tier",
+    "compute_novelbench_breakdown",
     "detect_answer_leakage",
     "deterministic_causal_trap_check",
     "estimate_qwen4_tokens",
+    "evaluate_external_case_causal_trap",
     "export_to_external_memory_cases",
+    "external_case_to_novel_case",
     "extract_novel_leakage_blacklist",
     "extract_train_disjoint_sets",
+    "format_novelbench_judge_expected",
     "get_causal_grading_rubric",
+    "is_novelbench_external_case",
     "load_novel_cases_jsonl",
     "merge_neon_audited_benchmark",
     "normalize_query_for_dedup",
@@ -2695,6 +2700,159 @@ def save_novel_bench_as_external_jsonl(
         for case in ext_cases:
             fh.write(json.dumps(case.to_dict(), ensure_ascii=False) + "\n")
     return len(ext_cases)
+
+
+def is_novelbench_external_case(case: ExternalMemoryCase) -> bool:
+    """Return True when an ``ExternalMemoryCase`` carries NovelBench stage/causal metadata."""
+    meta = case.metadata or {}
+    if any(k in meta for k in ("stage", "forbidden_wrong_answers", "causal_rationale", "acceptable_answers")):
+        return True
+    if str(meta.get("category") or case.category) in ALL_NOVEL_CATEGORIES:
+        return True
+    b_low = str(case.benchmark or "").strip().lower()
+    return b_low.startswith("novelbench") or b_low.startswith("strataq_novelbench")
+
+
+def external_case_to_novel_case(case: ExternalMemoryCase) -> NovelBenchCase:
+    """Reconstruct a lightweight ``NovelBenchCase`` from an ``ExternalMemoryCase`` + its ``metadata``."""
+    meta = case.metadata or {}
+    cat = str(meta.get("category") or case.category or "factual_recall").strip()
+    inferred_stage = 2 if cat in STAGE2_NEON_CAUSAL_CATEGORIES else 1
+    raw_stage = meta.get("stage")
+    try:
+        stage = int(raw_stage) if raw_stage is not None else inferred_stage
+    except (TypeError, ValueError):
+        stage = inferred_stage
+    raw_outdated = meta.get("outdated_fact")
+    outdated = str(raw_outdated).strip() if raw_outdated not in (None, "") else None
+    raw_cutoff = meta.get("cutoff_chapter_index", meta.get("cutoff_chapter"))
+    try:
+        cutoff_idx = None if raw_cutoff in (None, "") else int(raw_cutoff)
+    except (TypeError, ValueError):
+        cutoff_idx = None
+    return NovelBenchCase(
+        case_id=case.case_id,
+        book_id=str(meta.get("book_id") or case.conversation_id or case.case_id),
+        author_id=str(meta.get("author_id") or ""),
+        book_title=str(meta.get("book_title") or ""),
+        language=str(meta.get("language") or "zh").strip().lower(),
+        length_tier=str(meta.get("length_tier") or "long").strip().lower(),
+        category=cat,
+        stage=stage,
+        source_generator=str(meta.get("source_generator") or ("neon_authored" if stage >= 2 else "deepseek_stage1")),
+        query=case.query,
+        expected_answer=case.expected_answer,
+        acceptable_answers=_str_tuple(meta.get("acceptable_answers")),
+        forbidden_wrong_answers=_str_tuple(meta.get("forbidden_wrong_answers")),
+        should_abstain=bool(case.should_abstain),
+        outdated_fact=outdated,
+        evidence_chapter_ids=_str_tuple(meta.get("evidence_chapter_ids")),
+        evidence_chapter_indices=_int_tuple(meta.get("evidence_chapter_indices")),
+        evidence_quotes=_str_tuple(meta.get("evidence_quotes")),
+        target_chapter_id=str(meta.get("target_chapter_id") or ""),
+        cutoff_chapter_index=cutoff_idx,
+        causal_span_tokens=max(0, int(meta.get("causal_span_tokens") or 0)),
+        causal_rationale=str(meta.get("causal_rationale") or ""),
+        required_inference_steps=_str_tuple(meta.get("required_inference_steps")),
+        anchor_ids=_str_tuple(meta.get("anchor_ids")),
+        question_date=case.question_date,
+        neon_audit_status=str(meta.get("neon_audit_status") or "pending"),
+        neon_auditor_id=str(meta.get("neon_auditor_id") or ""),
+        grading_rubric=str(meta.get("grading_rubric") or ""),
+        metadata=dict(meta),
+    )
+
+
+def evaluate_external_case_causal_trap(case: ExternalMemoryCase, prediction: str) -> dict[str, Any]:
+    """Run ``deterministic_causal_trap_check`` directly on a NovelBench ``ExternalMemoryCase``."""
+    nb_case = external_case_to_novel_case(case)
+    diag = deterministic_causal_trap_check(nb_case, prediction)
+    diag["stage"] = nb_case.stage
+    diag["novel_category"] = nb_case.category
+    return diag
+
+
+def format_novelbench_judge_expected(case: ExternalMemoryCase) -> str:
+    """Return enriched rubric-aware reference text for ``DeepSeekJudge`` on NovelBench cases."""
+    if not is_novelbench_external_case(case):
+        return case.expected_answer
+    nb_case = external_case_to_novel_case(case)
+    if not (nb_case.acceptable_answers or nb_case.forbidden_wrong_answers or nb_case.grading_rubric or nb_case.causal_rationale):
+        return case.expected_answer
+    return nb_case.to_judge_item("", benchmark=case.benchmark, embed_strict_rubric=True).expected_answer
+
+
+def compute_novelbench_breakdown(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
+    """Compute concise per-stage, per-category, and deterministic causal-trap breakdown for eval reports.
+
+    Returns ``None`` when none of ``rows`` carry NovelBench stage/causal-trap fields so non-NovelBench
+    reports remain unchanged.
+    """
+    novel_rows = [
+        r for r in rows if ("stage" in r and r["stage"] is not None) or ("causal_trap_pass" in r)
+    ]
+    if not novel_rows:
+        return None
+
+    def _pct(num: int, den: int) -> float | None:
+        return round(100.0 * num / den, 2) if den > 0 else None
+
+    def _summarize_group(group: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+        n = len(group)
+        judged = [r for r in group if r.get("judge_correct") is not None]
+        j_acc = _pct(sum(1 for r in judged if bool(r.get("judge_correct"))), len(judged)) if judged else None
+        trap_rows = [r for r in group if r.get("causal_trap_pass") is not None]
+        trap_rate = (
+            _pct(sum(1 for r in trap_rows if bool(r.get("causal_trap_pass"))), len(trap_rows)) if trap_rows else None
+        )
+        forb_hits = sum(1 for r in group if bool(r.get("triggered_forbidden_traps")))
+        det_hits = sum(1 for r in group if bool(r.get("det_contains")))
+        return {
+            "count": n,
+            "judge_acc": j_acc,
+            "deterministic_causal_trap_pass_rate": trap_rate,
+            "forbidden_trap_triggered_count": forb_hits,
+            "forbidden_trap_triggered_rate": _pct(forb_hits, n),
+            "det_contains_pct": _pct(det_hits, n),
+        }
+
+    s1_rows = [r for r in novel_rows if int(r.get("stage") or 1) == 1]
+    s2_rows = [r for r in novel_rows if int(r.get("stage") or 1) >= 2]
+    s1_sum = _summarize_group(s1_rows) if s1_rows else None
+    s2_sum = _summarize_group(s2_rows) if s2_rows else None
+    all_sum = _summarize_group(novel_rows)
+
+    by_stage: dict[str, dict[str, Any]] = {}
+    if s1_sum is not None:
+        by_stage["stage1"] = s1_sum
+    if s2_sum is not None:
+        by_stage["stage2"] = s2_sum
+
+    by_cat_groups: dict[str, list[Mapping[str, Any]]] = {}
+    for r in novel_rows:
+        cat_k = str(r.get("novel_category") or r.get("category") or "unknown")
+        by_cat_groups.setdefault(cat_k, []).append(r)
+
+    by_category: dict[str, dict[str, Any]] = {}
+    for cat_k, grp in sorted(by_cat_groups.items()):
+        c_sum = _summarize_group(grp)
+        c_sum["stage"] = 2 if (cat_k in STAGE2_NEON_CAUSAL_CATEGORIES or int(grp[0].get("stage") or 1) >= 2) else 1
+        by_category[cat_k] = c_sum
+
+    return {
+        "total_novel_cases": len(novel_rows),
+        "stage1_count": len(s1_rows),
+        "stage2_causal_count": len(s2_rows),
+        "stage1_acc": s1_sum["judge_acc"] if s1_sum is not None else None,
+        "stage2_causal_acc": s2_sum["judge_acc"] if s2_sum is not None else None,
+        "stage1_trap_pass_rate": s1_sum["deterministic_causal_trap_pass_rate"] if s1_sum is not None else None,
+        "stage2_causal_trap_pass_rate": s2_sum["deterministic_causal_trap_pass_rate"] if s2_sum is not None else None,
+        "deterministic_causal_trap_pass_rate": all_sum["deterministic_causal_trap_pass_rate"],
+        "forbidden_trap_triggered_count": all_sum["forbidden_trap_triggered_count"],
+        "forbidden_trap_triggered_rate": all_sum["forbidden_trap_triggered_rate"],
+        "by_stage": by_stage,
+        "by_category": by_category,
+    }
 
 
 def extract_novel_leakage_blacklist(cases: Iterable[NovelBenchCase]) -> dict[str, Any]:

@@ -51,8 +51,15 @@ from strataq.eval.external_benchmarks import (  # noqa: E402
     EXTERNAL_BENCHMARK_NAMES,
     ExternalMemoryCase,
     load_external_cases_jsonl,
+    resolve_benchmark_path,
 )
 from strataq.eval.metrics import token_f1  # noqa: E402
+from strataq.eval.novel_causal_bench import (  # noqa: E402
+    compute_novelbench_breakdown,
+    evaluate_external_case_causal_trap,
+    format_novelbench_judge_expected,
+    is_novelbench_external_case,
+)
 import stage2_real_qwen4_train as s2  # noqa: E402
 
 MemTQwen4Config = StrataQConfig
@@ -251,10 +258,11 @@ def evaluate_benchmark_file(
     t_bench0 = time.monotonic()
 
     for conv_i, (conv_id, conv_cases) in enumerate(grouped.items(), start=1):
+        sess_holder = next((x for x in conv_cases if x.sessions), conv_cases[0])
         states, hist_tokens, commit_ms = _commit_sessions_into_memory(
             model,
             tokenizer,
-            conv_cases[0],
+            sess_holder,
             input_device=input_device,
             chunk_tokens=chunk_tokens,
             torch_mod=torch_mod,
@@ -304,31 +312,38 @@ def evaluate_benchmark_file(
                     torch_mod=torch_mod,
                 )
 
-            rows.append(
-                {
-                    "case_id": c.case_id,
-                    "conversation_id": conv_id,
-                    "category": c.category,
-                    "should_abstain": c.should_abstain,
-                    "history_tokens": hist_tokens,
-                    "commit_ms": round(commit_ms, 1),
-                    "ttft_ms": round(ttft_ms, 1),
-                    "state_mib": round(state_bytes / (1024.0 * 1024.0), 2),
-                    "used_thinking": use_th,
-                    "prediction": pred,
-                    "expected_answer": c.expected_answer,
-                    "det_contains": bool(det_contains),
-                    "det_f1": round(det_f1, 4),
-                    "prediction_without_memory": pred_off,
-                }
-            )
+            row_entry: dict[str, Any] = {
+                "case_id": c.case_id,
+                "conversation_id": conv_id,
+                "category": c.category,
+                "should_abstain": c.should_abstain,
+                "history_tokens": hist_tokens,
+                "commit_ms": round(commit_ms, 1),
+                "ttft_ms": round(ttft_ms, 1),
+                "state_mib": round(state_bytes / (1024.0 * 1024.0), 2),
+                "used_thinking": use_th,
+                "prediction": pred,
+                "expected_answer": c.expected_answer,
+                "det_contains": bool(det_contains),
+                "det_f1": round(det_f1, 4),
+                "prediction_without_memory": pred_off,
+            }
+            if is_novelbench_external_case(c):
+                trap_diag = evaluate_external_case_causal_trap(c, pred)
+                row_entry["stage"] = int(trap_diag["stage"])
+                row_entry["novel_category"] = str(trap_diag["novel_category"])
+                row_entry["causal_trap_pass"] = bool(trap_diag["pass_heuristic"])
+                row_entry["causal_trap_matched_expected"] = bool(trap_diag["matched_expected"])
+                row_entry["triggered_forbidden_traps"] = list(trap_diag["triggered_forbidden_traps"])
+                row_entry["negated_forbidden_mentions"] = list(trap_diag["negated_forbidden_mentions"])
+            rows.append(row_entry)
             judge_items.append(
                 JudgeItem(
                     case_id=c.case_id,
                     benchmark=bench_name,
                     category=c.category,
                     question=c.query,
-                    expected_answer=c.expected_answer,
+                    expected_answer=format_novelbench_judge_expected(c),
                     prediction=pred,
                     should_abstain=c.should_abstain,
                 )
@@ -370,7 +385,8 @@ def evaluate_benchmark_file(
         else None
     )
 
-    return {
+    nb_breakdown = compute_novelbench_breakdown(rows)
+    result_payload: dict[str, Any] = {
         "benchmark": bench_name,
         "num_cases": len(rows),
         "num_conversations": len(grouped),
@@ -386,6 +402,12 @@ def evaluate_benchmark_file(
         "elapsed_s": round(time.monotonic() - t_bench0, 1),
         "cases": rows,
     }
+    if nb_breakdown is not None:
+        result_payload["stage1_acc"] = nb_breakdown["stage1_acc"]
+        result_payload["stage2_causal_acc"] = nb_breakdown["stage2_causal_acc"]
+        result_payload["deterministic_causal_trap_pass_rate"] = nb_breakdown["deterministic_causal_trap_pass_rate"]
+        result_payload["novelbench_breakdown"] = nb_breakdown
+    return result_payload
 
 
 def main() -> int:
@@ -449,10 +471,10 @@ def main() -> int:
         "benchmarks": {},
     }
     for bname in selected:
-        fp = bench_dir / f"{bname}_eval.jsonl"
-        if not fp.is_file():
-            _log(f"Skipping {bname}: missing {fp}")
-            full_report["benchmarks"][bname] = {"error": f"missing {fp.name}"}
+        fp = resolve_benchmark_path(bench_dir, bname)
+        if fp is None or isinstance(fp, list) or not fp.is_file():
+            _log(f"Skipping {bname}: missing benchmark file under {bench_dir}")
+            full_report["benchmarks"][bname] = {"error": f"missing {bname}_eval.jsonl(.gz)"}
             continue
         res = evaluate_benchmark_file(
             model,

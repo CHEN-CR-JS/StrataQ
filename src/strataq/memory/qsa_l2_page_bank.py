@@ -620,6 +620,28 @@ class StrataQL2PageBank:
     def total_routing_mib(self) -> float:
         return sum(p.routing_nbytes() for p in self.pages) / (1024.0 * 1024.0)
 
+    def release(self) -> None:
+        """Explicitly drop all L2 page KV/routing/linear-state tensor references for immediate Host/GPU reclamation."""
+        self.pages.clear()
+        self.sys_cache = None
+        self.latest_linear_recurrent.clear()
+        self.latest_linear_conv.clear()
+        self.latest_linear_cum.clear()
+        self.flat_emb_q = None
+        self.flat_emb_sc = None
+        self.emb_page_ids = None
+        self.emb_win_ids = None
+        self.flat_bi_q = None
+        self.flat_bi_sc = None
+        self.bi_page_ids = None
+        self.bi_win_ids = None
+        self.win_to_page_ids = None
+        self.win_epoch_days = None
+        self.emb_vocab_mean = None
+        self.ctx_proj = None
+        self.ctx_mean = None
+        self.flat_ctx_norm = None
+
     def _pending_stage_b_cluster_ids(self, cfg: EvolvingConsolidationConfig | None = None) -> list[int]:
         if self.lifecycle != "evolving" or not self.pages:
             return []
@@ -1919,19 +1941,56 @@ def apply_stage_a_tensor_delta_thinning(
         else:
             page_ctx = F.normalize(centered, p=2, dim=-1)
         page_ctx = t.where(valid_mask.unsqueeze(1), page_ctx, t.zeros_like(page_ctx))
-        ctx_sim = t.matmul(page_ctx, page_ctx.transpose(0, 1))
-
         eligible = [pg.tier_state in (0, 1) and valid_flags[idx] for idx, pg in enumerate(bank.pages)]
         raw_pairs: list[tuple[int, int]] = []
         ctx_thr = float(eff_cfg.contextual_sim_threshold)
-        for i in range(n_pages):
-            if not eligible[i]:
-                continue
-            for j in range(i + 1, n_pages):
-                if not eligible[j]:
-                    continue
-                if float(ctx_sim[i, j].item()) >= ctx_thr:
-                    raw_pairs.append((i, j))
+        max_neighbors_per_page = 8
+        elig_idxs = [idx for idx, ok in enumerate(eligible) if ok]
+        if len(elig_idxs) >= 2:
+            if hasattr(t, "triu") and hasattr(t, "nonzero") and hasattr(page_ctx, "index_select"):
+                elig_t = t.tensor(elig_idxs, dtype=t.long, device=input_device)
+                elig_ctx = page_ctx.index_select(0, elig_t)
+                n_elig = int(elig_ctx.shape[0])
+                blk_sz = min(512, max(64, (16 * 1024 * 1024) // max(1, n_elig)))
+                for r0 in range(0, n_elig, blk_sz):
+                    r1 = min(n_elig, r0 + blk_sz)
+                    n_rem = n_elig - r0
+                    if n_rem <= 1:
+                        continue
+                    q_blk = elig_ctx[r0:r1]
+                    sim_row = t.matmul(q_blk, elig_ctx[r0:].transpose(0, 1))
+                    sq = r1 - r0
+                    upper_m = t.triu(t.ones((sq, sq), dtype=t.bool, device=input_device), diagonal=1)
+                    sim_row[:, :sq] = t.where(upper_m, sim_row[:, :sq], t.full_like(sim_row[:, :sq], -2.0))
+                    k_nb = min(max_neighbors_per_page, n_rem - 1)
+                    if k_nb > 0 and hasattr(t, "topk"):
+                        top_v, top_c = t.topk(sim_row, k=k_nb, dim=1, largest=True)
+                        hit_rc = t.nonzero(top_v >= ctx_thr, as_tuple=False).tolist()
+                        top_c_l = top_c.tolist()
+                        for ri, ki in hit_rc:
+                            ci = int(top_c_l[ri][ki])
+                            raw_pairs.append((elig_idxs[r0 + ri], elig_idxs[r0 + ci]))
+                    else:
+                        hit_rc = t.nonzero(sim_row >= ctx_thr, as_tuple=False).tolist()
+                        per_row_cnt: dict[int, int] = {}
+                        for ri, ci in hit_rc:
+                            cnt = per_row_cnt.get(ri, 0)
+                            if cnt < max_neighbors_per_page:
+                                per_row_cnt[ri] = cnt + 1
+                                raw_pairs.append((elig_idxs[r0 + ri], elig_idxs[r0 + ci]))
+            else:
+                ctx_sim = t.matmul(page_ctx, page_ctx.transpose(0, 1))
+                for pos_i, i in enumerate(elig_idxs):
+                    row_hits: list[tuple[float, int]] = []
+                    for j in elig_idxs[pos_i + 1 :]:
+                        sv = float(ctx_sim[i, j].item())
+                        if sv >= ctx_thr:
+                            row_hits.append((sv, j))
+                    if len(row_hits) > max_neighbors_per_page:
+                        row_hits.sort(key=lambda item: (-item[0], item[1]))
+                        row_hits = row_hits[:max_neighbors_per_page]
+                    for _, j in row_hits:
+                        raw_pairs.append((i, j))
 
         if not raw_pairs:
             gt, gf, gc = _graduate_deferred_superseded()
@@ -1943,6 +2002,9 @@ def apply_stage_a_tensor_delta_thinning(
             }
 
         cand_pids = sorted({pid for pair in raw_pairs for pid in pair})
+        sketch_dtype = (
+            t.float16 if (len(cand_pids) > 512 and str(input_device).startswith("cuda")) else t.float32
+        )
         sketches: dict[int, Tensor] = {}
         for pid in cand_pids:
             pg = bank.pages[pid]
@@ -1951,9 +2013,9 @@ def apply_stage_a_tensor_delta_thinning(
                     dequantize_tensor_int8(pg.emb_sketch_q, pg.emb_sketch_sc, dtype=t.float32, device=input_device),
                     p=2,
                     dim=-1,
-                )
+                ).to(dtype=sketch_dtype)
             else:
-                sketches[pid] = t.empty((0, int(bank.emb_proj.shape[-1])), dtype=t.float32, device=input_device)
+                sketches[pid] = t.empty((0, int(bank.emb_proj.shape[-1])), dtype=sketch_dtype, device=input_device)
 
         # Pure-tensor negation/contradiction guard: never pair an affirmative session with a negation denial!
         has_neg: dict[int, bool] = {pid: False for pid in cand_pids}
@@ -1967,7 +2029,7 @@ def apply_stage_a_tensor_delta_thinning(
                 )
                 if bank.emb_vocab_mean is not None:
                     neg_raw = neg_raw - bank.emb_vocab_mean.to(device=input_device)
-                neg_e = F.normalize(neg_raw, p=2, dim=-1)
+                neg_e = F.normalize(neg_raw, p=2, dim=-1).to(dtype=sketch_dtype)
                 for pid in cand_pids:
                     e_p = sketches[pid]
                     if int(e_p.shape[0]) > 0:
@@ -1994,7 +2056,7 @@ def apply_stage_a_tensor_delta_thinning(
                             ),
                             p=2,
                             dim=-1,
-                        )
+                        ).to(dtype=sketch_dtype)
                     )
 
         weights: dict[int, Tensor] = {}
@@ -2029,6 +2091,10 @@ def apply_stage_a_tensor_delta_thinning(
             overlap = (2.0 * cov_i * cov_j) / max(1e-6, cov_i + cov_j)
             if overlap >= ov_thr:
                 verified_pairs.append((i, j))
+
+        del sketches, weights, ref_sketches, raw_mat, page_ctx
+        if hasattr(t, "cuda") and t.cuda.is_available():
+            t.cuda.empty_cache()
 
     if not verified_pairs:
         gt, gf, gc = _graduate_deferred_superseded()
@@ -2209,7 +2275,17 @@ def commit_sessions_to_strataq_bank(
 
     # 2. Segment sessions into atomic pages (4-token aligned, ZERO User text pre-truncation!)
     est_chars = sum(len(s.text if hasattr(s, "text") else str(s)) for s in sessions)
-    do_precompact = bool(est_chars > 2_500_000 and force_kv_bits is None)
+    has_assistant_turns = False
+    if est_chars > 2_500_000 and sessions:
+        sample_step = max(1, len(sessions) // 16)
+        for s_sample in sessions[::sample_step][:16]:
+            s_raw = s_sample.text if hasattr(s_sample, "text") else str(s_sample)
+            s_ts = getattr(s_sample, "timestamp", "") or ""
+            _, s_turns = _parse_session_turns(s_raw, session_idx=0, timestamp=s_ts)
+            if any(role.lower() == "assistant" for role, _ in s_turns):
+                has_assistant_turns = True
+                break
+    do_precompact = bool(est_chars > 2_500_000 and has_assistant_turns and force_kv_bits is None)
     eff_asst_lead = 32 if do_precompact else DEFAULT_CORE_ASSISTANT_LEAD_TOKENS
     eff_max_page = min(int(max_page_tokens), 1024) if do_precompact else int(max_page_tokens)
     recent_uncompacted_chars = (
@@ -2225,7 +2301,8 @@ def commit_sessions_to_strataq_bank(
         precompact_assistant=do_precompact,
         recent_uncompacted_chars=recent_uncompacted_chars,
     )
-    raw_pages: list[tuple[tuple[int, ...], list[int], list[bool], list[tuple[list[int], float, list[int]]]]] = []
+    raw_pages: list[Any] = []
+    core_total_tokens = 0
     for s_tup, pids, pflags, pwins in raw_pages_unaligned:
         aligned = list(pids)
         a_flags = list(pflags)
@@ -2233,7 +2310,9 @@ def commit_sessions_to_strataq_bank(
             aligned.append(pad_tok_id)
             a_flags.append(False)
         if aligned:
+            core_total_tokens += sum(1 for f in a_flags if f)
             raw_pages.append((s_tup, aligned, a_flags, pwins))
+    del raw_pages_unaligned
     raw_total_tokens = sys_len + sum(len(pids) for _, pids, _, _ in raw_pages)
 
     proj_dim = DEFAULT_PROJ_DIM if raw_total_tokens <= 1_500_000 else DEFAULT_ULTRA_PROJ_DIM
@@ -2258,19 +2337,30 @@ def commit_sessions_to_strataq_bank(
             kv_bits = 4
         else:
             avail_ram = _available_host_ram_gib()
-            kv_bits = 43 if avail_ram >= 72.0 else (42 if avail_ram >= 50.0 else 2)
+            tail_tokens = max(0, raw_total_tokens - sys_len - core_total_tokens)
+            est_43_gib = (core_total_tokens * 5696 + tail_tokens * 4352) / (1024.0**3)
+            est_42_gib = (core_total_tokens * 5696 + tail_tokens * 3072) / (1024.0**3)
+            ram_budget_gib = max(24.0, 0.58 * avail_ram)
+            if avail_ram >= 72.0 and est_43_gib <= ram_budget_gib:
+                kv_bits = 43
+            elif avail_ram >= 50.0 and est_42_gib <= ram_budget_gib:
+                kv_bits = 42
+            else:
+                kv_bits = 2
 
-    eff_roll_win = max(max_page_tokens * 2 + sys_len, int(rolling_window_tokens))
+    eff_roll_win = max(eff_max_page * 2 + sys_len, int(rolling_window_tokens))
     if raw_total_tokens > 2_000_000:
-        eff_roll_win = min(eff_roll_win, max(max_page_tokens * 2 + sys_len, 12_288))
-    eff_keep_tail = min(DEFAULT_ROLLING_KEEP_TAIL, max(max_page_tokens, (eff_roll_win - sys_len) // 2))
+        eff_roll_win = min(eff_roll_win, max(eff_max_page * 2 + sys_len, 12_288))
+    eff_keep_tail = min(DEFAULT_ROLLING_KEEP_TAIL, max(eff_max_page, (eff_roll_win - sys_len) // 2))
 
     pages: list[MemTV4L2Page] = []
     pos_cursor = sys_len
 
     with t.no_grad():
         n_pages = len(raw_pages)
-        for p_idx, (sess_tup, page_ids, page_core_flags, page_wins) in enumerate(raw_pages):
+        for p_idx in range(n_pages):
+            sess_tup, page_ids, page_core_flags, page_wins = raw_pages[p_idx]
+            raw_pages[p_idx] = None
             pg, pos_cursor = _encode_page_into_l2(
                 text_model=text_model,
                 tm_cache_kw=tm_cache_kw,
@@ -2590,7 +2680,20 @@ def compact_evolving_clusters_idle(
             continue
 
         head_pid = head_pids[-1]
-        sup_pids_sorted = sorted(sup_pids)
+        # Bound Stage-B BF16 L1 assembly to <=49,152 tokens so huge topic clusters on 20M-token books never OOM VRAM!
+        stage_b_tok_cap = 49_152
+        head_toks = int(bank.pages[head_pid].token_len) + int(bank.sys_token_len)
+        capped_sup: list[int] = []
+        used_tok = head_toks
+        for spid in sorted(sup_pids):
+            pt = int(bank.pages[spid].token_len)
+            if capped_sup and (used_tok + pt > stage_b_tok_cap):
+                break
+            capped_sup.append(spid)
+            used_tok += pt
+        sup_pids_sorted = capped_sup
+        if not sup_pids_sorted:
+            continue
         assemble_pids = sorted([*sup_pids_sorted, head_pid])
 
         # 1. Assemble cluster versions purely from tensor L2 pages -> temporary L1 cache!
@@ -2909,9 +3012,11 @@ def route_l2_pages_for_query(
                     prf_mask = (wids_e.unsqueeze(1) == top_prf_w.unsqueeze(0)).any(dim=1)
                     prf_idx = t.nonzero(prf_mask, as_tuple=False).squeeze(-1)
                     if 8 <= int(prf_idx.numel()) <= 1536:
+                        prf_idx_q = prf_idx.to(device=bank.flat_emb_q.device)
+                        prf_idx_sc = prf_idx.to(device=bank.flat_emb_sc.device)
                         e_cand = dequantize_tensor_int8(
-                            bank.flat_emb_q[prf_idx],
-                            bank.flat_emb_sc[prf_idx],
+                            bank.flat_emb_q[prf_idx_q],
+                            bank.flat_emb_sc[prf_idx_sc],
                             dtype=t.float32,
                             device=input_device,
                         )

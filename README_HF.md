@@ -23,7 +23,7 @@ tags:
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/CHEN-CR-JS/StrataQ/blob/main/LICENSE)
 [![Adapter Size](https://img.shields.io/badge/Adapter-38.8%20MiB-16a34a.svg)](#public-model-files)
 
-**StrataQ** (*Stratified QSA Evolving Tensor Memory*, package `strataq`) is an independent, clean-room **MIT** pure-tensor long-term memory adapter for frozen **`Qwen/Qwen4-35B-A3B`** and **`Qwen/Qwen4-35B-A3B-FP8`** backbones. With a **`38.77 MiB` (`20.3M`-parameter) QSA adapter** and **`<= 320 MiB` active GPU L1 tensor state**, StrataQ achieves **`94.0%` on LoCoMo** and **`70.0%` SOTA on `BEAM-10M` (`11.43M` raw tokens)** — zero external RAG database, zero raw text stored in memory pages, and bit-exact zero regression when memory is off.
+**StrataQ** (*Stratified QSA Evolving Tensor Memory*, package `strataq`) is an independent, clean-room **MIT** pure-tensor long-term memory adapter for frozen **`Qwen/Qwen4-35B-A3B`** and **`Qwen/Qwen4-35B-A3B-FP8`** backbones. With a **`38.77 MiB` (`20.3M`-parameter) QSA adapter** and **`<= 320 MiB` active GPU L1 tensor state**, StrataQ achieves **`94.0%` on LoCoMo**, **`70.0%` SOTA on `BEAM-10M` (`11.43M` raw tokens)**, and **`93.25%` on `StrataQ-NovelBench-20M`** (up to **`22.89M` tokens in a single document**, `92.41%` Stage-2 causal / `97.30%` irreversible physical constraint) — zero external RAG database, zero raw text stored in memory pages, and **`11/11` bit-exact zero regression (`0.0%` delta)** on Artificial Analysis capability suites.
 
 > **⚠️ AI-Built Project Disclaimer / 免责声明与勘误邀请**
 > - **English**: Almost the entire architecture evolution, implementation, training, and evaluation workflow of this project was autonomously built by **AI (Gemini 4 / Antigravity)**. No guarantee is made that every benchmark figure or piece of internal logic is 100% bug-free. Audits, bug reports, and pull requests via [GitHub Issues / PRs](https://github.com/CHEN-CR-JS/StrataQ/issues) are warmly welcomed!
@@ -61,17 +61,27 @@ tags:
 
 ### 1. Long-Horizon Memory Benchmarks (`DeepSeekJudge`, `memory_read=False` = `0.0%`)
 
-| Benchmark | Context Scale | StrataQ (`FP8`) | StrataQ (`BF16`) | Published External Baselines |
-|---|---:|---:|---:|---|
-| **LoCoMo** | ~25K tok | **`94.0%`** | **`94.0%`** | Hindsight `92.0%` · Honcho `89.9%` · MemOS `88.83%` · OpenViking `82.86%` |
-| **PersonaMem-v2** | ~34K tok | **`72.0%`** | **`68.0%`** | MemOS `40.58%` |
-| **HaluMem** | ~195K tok | **`94.0%`** | **`90.0%`** | MemOS `80.91%` |
-| **LongMemEval-S** | ~115K tok | `84.0%` | **`90.0%`** *(2% hallu.)* | Hindsight-20B `83.6%` · Hindsight-120B `89.0%` · MemOS `89.2%` |
-| **BEAM (100K / 500K)** | 100K–500K tok | `60.0%` | **`66.0%`** *(100K: `75.0%`)* | MemOS `56.75%` · Hindsight-500K `71.1%` · Hindsight-100K `75.0%` |
-| **BEAM-1M** | 1.02M tok | `46.0%` | **`60.0%`** | MemOS `56.75%` · Hindsight-1M `73.9%` |
-| **`BEAM-10M`** | **11.43M tok** | **`70.0%`** *(`247.56 ms` TTFT)* | **`70.0%`** *(`349.03 ms` TTFT)* | **#1 Hindsight `64.1%` (`+5.9%`)** · **MemOS `56.75%` (`+13.25%`)** |
+| Benchmark | Context Scale | StrataQ Verbatim (`FP8`) | StrataQ Evolving (`FP8`) | StrataQ Verbatim (`BF16`) | Published External Baselines |
+|---|---:|---:|---:|---:|---|
+| **LoCoMo** | ~25K tok | **`94.0%`** | `87.5%` | **`94.0%`** | Hindsight `92.0%` · Honcho `89.9%` · MemOS `88.83%` · OpenViking `82.86%` |
+| **PersonaMem-v2** | ~34K tok | **`72.0%`** | `70.0%` | **`68.0%`** | MemOS `40.58%` |
+| **HaluMem** | ~195K tok | **`94.0%`** | `87.5%` | **`90.0%`** | MemOS `80.91%` |
+| **LongMemEval-S** | ~115K tok | `84.0%` | **`87.5%`** | **`90.0%`** *(2% hallu.)* | Hindsight-20B `83.6%` · Hindsight-120B `89.0%` · MemOS `89.2%` |
+| **BEAM (100K / 500K)** | 100K–500K tok | `60.0%` | `60.0%` | **`66.0%`** *(100K: `75.0%`)* | MemOS `56.75%` · Hindsight-500K `71.1%` · Hindsight-100K `75.0%` |
+| **BEAM-1M** | 1.02M tok | `46.0%` | — | **`60.0%`** | MemOS `56.75%` · Hindsight-1M `73.9%` |
+| **`BEAM-10M`** | **11.43M tok** | **`70.0%`** *(`247.56 ms` TTFT)* | **`70.0%`** *(`pro` `524K`)* | **`70.0%`** *(`349.03 ms` TTFT)* | **#1 Hindsight `64.1%` (`+5.9%`)** · **MemOS `56.75%` (`+13.25%`)** |
 
-### 2. GPU L1 Budget vs. Context Window Sweep (Sweep A — `BEAM-10M`, FP8 `batch=5`)
+### 2. `StrataQ-NovelBench-20M` — Ultra-Long Causal Memory (Up to `22.89M` Single-Document Tokens, FP8 `evolving`)
+
+| Suite | Corpus Scale (Max Single Doc) | Cases (S1 / S2) | Overall | Stage-1 Recall | Stage-2 Causal | Irreversible Constraint | Halluc. | Mean TTFT | Max GPU L1 | `memory_read=False` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`StrataQ-NovelBench-20M`** *(14 ZH/EN Books incl. 22M ZH & EN Epics)* | **`45.57M` tok** (**`22.89M` tok**) | **`415`** (`257` / `158`) | **`93.25%`** | **`93.77%`** | **`92.41%`** | **`97.30%`** | **`4.34%`** | **`236.4 ms`** | **`313.59 MiB`** | `60.0%` *(classic prior)* |
+| **5-Book Chinese Web-Fiction Zero-Prior Holdout** | **`14.26M` tok** (`4.14M` tok) | **`384`** (`258` / `126`) | **`89.58%`** | **`93.80%`** | **`80.95%`** | **`90.32%`** | `7.03%` | `262.9 ms` | **`313.59 MiB`** | **`0.0%`** *(zero prior)* |
+
+- **Stage-2 Breakdown (`NovelBench-20M` / 5-Book Zero-Prior Holdout)**: `irreversible_physical_constraint` **`97.30%` / `90.32%`**, `adversarial_abstention_trap` **`100.00%` / `93.33%`**, `epistemic_asymmetry_and_secrets` **`96.67%` / `83.87%`**, `identity_and_alias_evolution` **`95.45%` / `50.00%`**, `temporal_spatial_invariant` **`90.48%` / `86.67%`**, `cross_million_causal_chain` **`72.00%` / `72.22%`**.
+- **22.89M-Token Single-Document Proof**: `22,888,432` committed tokens across `12,728` pure-tensor L2 pages within **`313.59 MiB <= 320 MiB`** active GPU L1 (`236.4 ms` mean TTFT), with Stage-A+B evolving consolidation freeing **`6.26 GiB`**.
+
+### 3. GPU L1 Budget vs. Context Window Sweep (Sweep A — `BEAM-10M`, FP8 `batch=5`)
 
 | Profile | Context Window | Active GPU L1 Budget | Indexer Budget | Peak VRAM (`+Δ` / Per-Slot) | Mean TTFT | Wall Time | `BEAM-10M` Judge | Findings |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
@@ -81,7 +91,7 @@ tags:
 | `ctx_512k_l1_256k` | `512K` | `262,144` tok (`1,440.00 MiB`) | `131K` | `91.84 GiB` (`+56.50 GiB` / `11.30 GiB`/slot) | `735.50 ms` | `1,609.3 s` | `65.0%` | `0%` gain at `4×` slower wall time |
 | `ctx_1m_l1_512k` | `1M` | `524,288` tok (`2,864.00 MiB`) | `131K` | OOM at `94.94 / 94.97 GiB` (`batch=5`) | — | — | — | Auto-capped to `batch=1` after empirical `2.2×` slot calibration |
 
-### 3. Host-RAM L2 Evolving Horizons Sweep (Sweep B — `BEAM-10M`, `lifecycle="evolving"`)
+### 4. Host-RAM L2 Evolving Horizons Sweep (Sweep B — `BEAM-10M`, `lifecycle="evolving"`)
 
 Measured on **`NVIDIA RTX PRO 6000 Blackwell 96GB`**, **`Qwen/Qwen4-35B-A3B-FP8`**, **`BEAM-10M` (`11.43M` raw tokens)**, with active GPU L1 fixed at **`313.59 MiB`** (`48.4 GiB` peak VRAM, `~242 ms` TTFT) across all 4 Host-RAM tiers:
 
@@ -92,11 +102,11 @@ Measured on **`NVIDIA RTX PRO 6000 Blackwell 96GB`**, **`Qwen/Qwen4-35B-A3B-FP8`
 | **`524K` (`pro` — Sweet Spot)** | **`11.30 GiB`** | **`860`** | **`25` (`-127.8 MiB`)** | **`8`** | **`70.0%`** | **Ties all-time `70.0%` SOTA & beats `#1` Hindsight (`64.1%`) by `+5.9%` even at `batch=5`** |
 | `1M` (`ultra`) | `13.15 GiB` | `1,708` | `27` (`-147.5 MiB`) | `8` | `60.0%` | Wider recent window adds RAM without accuracy gain |
 
-### 4. General Capability Preservation & Throughput (FP8 Paired A/B)
+### 5. General Capability Preservation (All `11/11` Artificial Analysis Suites) & Throughput (FP8 Paired A/B)
 
-- **Bit-exact identity when `memory_read=False`**: `first_16_token_ids` `100%` identical to bare `Qwen/Qwen4-35B-A3B-FP8`.
-- **Zero regression across 10 paired A/B suites**: `GPQA/ARC` `90% -> 90%`, `MMLU-Pro` `90% -> 100% (+10%)`, `AIME 2025` `40% -> 50% (+10%)`, `LiveCodeBench` `20% -> 40% (+20%)`, `IFEval` `40% -> 60% (+20%)`, `Terminal-Bench` `83.33% -> 83.33%`, `HLE/TheoremQA` `16.67% -> 33.33% (+16.66%)`, `AA-Omniscience` `16.67% -> 16.67%`, `CritPt` `0% -> 0%`, `SciCode` `0% -> 0%`.
-- **FP8 `TurboDecodeEngine` throughput**: `23.45 tok/s` bare vs. **`22.12 tok/s` (`94.3%`)** with active 59K memory state (`74.3 ms` TTFT); batched aggregate **`712.8 tok/s`** (`batch=32`) and **`1,126.3 tok/s`** (`batch=64`).
+- **Bit-exact identity when `memory_read=False`**: `first_16_token_ids` `100%` identical to bare `Qwen/Qwen4-35B-A3B-FP8` (`23.39` vs. `23.41 tok/s`, `99.91%`).
+- **Zero regression across all `11/11` Artificial Analysis suites (`220/220` items, `20`/suite, `100%` bit-exact `StrataQSmartMemoryRouter` bypass, `0.0%` delta on every suite)**: `GPQA/ARC` `95.0%`, `MMLU-Pro` `80.0%`, `AIME 2025` `25.0%`, `LiveCodeBench` `45.0%`, `IFEval` `70.0%`, `IFBench` `85.0%`, `AA-Omniscience` `15.0%` (non-hallucination `80.0%`), `HLE/TheoremQA` `15.0%`, `CritPt` `0.0%`, `SciCode` `0.0%`, `AA-LCR` (`LongBench-v2`) `65.0%`.
+- **FP8 `TurboDecodeEngine` throughput**: **`23.41 tok/s`** bare (`68.72 ms` TTFT) vs. **`22.48 tok/s` (`96.03%`, `73.84 ms` TTFT)** with active 55K memory state (`214.96 MiB`); concurrent batched aggregate **`179.7 tok/s`** (`batch=8`), **`360.0 tok/s`** (`batch=16`), **`707.3 tok/s`** (`batch=32`), and **`1,129.8 tok/s`** (`batch=64`, `43.92 GiB` VRAM).
 
 ---
 

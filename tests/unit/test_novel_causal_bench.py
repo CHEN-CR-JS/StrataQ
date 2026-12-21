@@ -21,7 +21,13 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from strataq.eval.deepseek_judge import DeepSeekJudge  # noqa: E402
-from strataq.eval.external_benchmarks import ExternalMemoryCase, load_external_cases_jsonl  # noqa: E402
+from strataq.eval.external_benchmarks import (  # noqa: E402
+    BENCHMARK_FILENAME_REGISTRY,
+    ExternalMemoryCase,
+    SessionBlock,
+    load_external_cases_jsonl,
+    resolve_benchmark_path,
+)
 from strataq.eval.novel_causal_bench import (  # noqa: E402
     ALL_NOVEL_CATEGORIES,
     CAUSAL_GRADING_RUBRIC_TEMPLATES,
@@ -48,13 +54,17 @@ from strataq.eval.novel_causal_bench import (  # noqa: E402
     build_neon_audit_packets_for_book,
     build_novel_causal_judge_prompt,
     classify_length_tier,
+    compute_novelbench_breakdown,
     detect_answer_leakage,
     deterministic_causal_trap_check,
     estimate_qwen4_tokens,
+    evaluate_external_case_causal_trap,
     export_to_external_memory_cases,
     extract_novel_leakage_blacklist,
     extract_train_disjoint_sets,
+    format_novelbench_judge_expected,
     get_causal_grading_rubric,
+    is_novelbench_external_case,
     load_novel_cases_jsonl,
     merge_neon_audited_benchmark,
     query_ngram_similarity,
@@ -1036,6 +1046,265 @@ class TestExternalMemoryExportAndCausalJudge(unittest.TestCase):
             self.assertTrue(verdicts[0].correct)
             self.assertFalse(verdicts[1].correct)
             self.assertTrue(verdicts[1].hallucinated)
+
+
+class TestSharedSessionsHydrationAndEvalBreakdown(unittest.TestCase):
+    """Test zero-duplication shared-session loading, stratified slicing, registry resolution, and NovelBench metrics."""
+
+    def test_benchmark_filename_registry_and_resolve_path(self) -> None:
+        self.assertIn("novelbench_user_5books_eval.jsonl.gz", BENCHMARK_FILENAME_REGISTRY["novelbench_user_5books"])
+        self.assertIn("novelbench_20m_zh_en_eval.jsonl.gz", BENCHMARK_FILENAME_REGISTRY["novelbench_20m_zh_en"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp)
+            p5 = bdir / "novelbench_user_5books_eval.jsonl.gz"
+            p20 = bdir / "novelbench_20m_zh_en_eval.jsonl.gz"
+            p5.write_bytes(b"")
+            p20.write_bytes(b"")
+            self.assertEqual(resolve_benchmark_path(bdir, "novelbench_user_5books"), p5)
+            self.assertEqual(resolve_benchmark_path(bdir, "novelbench_20m_zh_en"), p20)
+            self.assertEqual(resolve_benchmark_path(bdir, "strataq_novelbench_20m"), p20)
+            self.assertIsNone(resolve_benchmark_path(bdir, "nonexistent_suite"))
+
+    def test_shared_sessions_hydration_zero_ram_copy_and_stratified_max_cases_40(self) -> None:
+        import gzip
+        from collections import OrderedDict
+
+        scripts_dir = REPO_ROOT / "scripts"
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        import eval_external_memory_suite as ext_eval
+
+        book_ids = [f"user_zh_book_{i}" for i in range(5)]
+        cats = [
+            "irreversible_physical_constraint",
+            "epistemic_asymmetry_and_secrets",
+            "identity_and_alias_evolution",
+            "cross_million_causal_chain",
+            "temporal_spatial_invariant",
+            "adversarial_abstention_trap",
+            "factual_recall",
+            "state_update",
+            "multi_hop_relation",
+            "timeline_ordering",
+        ]
+        # Build zero-duplication round-robin .jsonl.gz where ONLY case #0 of each book stores sessions
+        # plus one out-of-order case before its primary holder for book_4 to verify deferred hydration too!
+        rows: list[dict[str, Any]] = []
+        # Out-of-order early row pointing to book_4 before book_4's primary holder appears
+        rows.append(
+            ExternalMemoryCase(
+                benchmark="novelbench_user_5books",
+                case_id="user_zh_book_4_pre0",
+                conversation_id="user_zh_book_4",
+                category="factual_recall",
+                sessions=(),
+                query="Pre-primary question for book 4?",
+                expected_answer="Answer 4",
+                metadata={"stage": 1, "sessions_shared_with_conversation_id": "user_zh_book_4"},
+            ).to_dict()
+        )
+        for q_round in range(20):
+            for bi, bid in enumerate(book_ids):
+                cat = cats[(q_round + bi) % len(cats)]
+                sess = (
+                    tuple(
+                        SessionBlock(session_id=f"{bid}_ch{ci:03d}", timestamp=f"Ch{ci}", text=f"{bid} chapter {ci}")
+                        for ci in range(1, 5 + bi)
+                    )
+                    if q_round == 0
+                    else ()
+                )
+                rows.append(
+                    ExternalMemoryCase(
+                        benchmark="novelbench_user_5books",
+                        case_id=f"{bid}_q{q_round:02d}",
+                        conversation_id=bid,
+                        category=cat,
+                        sessions=sess,
+                        query=f"Question {q_round} on {bid}?",
+                        expected_answer=f"Answer {q_round}",
+                        should_abstain=(cat == "adversarial_abstention_trap"),
+                        metadata={
+                            "stage": 2 if cat in STAGE2_NEON_CAUSAL_CATEGORIES else 1,
+                            "sessions_shared_with_conversation_id": bid,
+                        },
+                    ).to_dict()
+                )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gz_p = Path(tmp) / "novelbench_user_5books_eval.jsonl.gz"
+            with gzip.open(gz_p, "wt", encoding="utf-8") as fh:
+                for r in rows:
+                    fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+
+            loaded = load_external_cases_jsonl(gz_p)
+            self.assertEqual(len(loaded), len(rows))
+
+            # Every case (including the out-of-order pre0 case!) must share the EXACT immutable tuple per book
+            primary_by_book: dict[str, tuple[SessionBlock, ...]] = {}
+            for c in loaded:
+                self.assertGreater(len(c.sessions), 0, msg=f"{c.case_id} lost sessions")
+                if c.conversation_id not in primary_by_book:
+                    primary_by_book[c.conversation_id] = c.sessions
+                else:
+                    self.assertIs(c.sessions, primary_by_book[c.conversation_id])
+
+            # Stratified --max-cases 40 re-orders by category; verify every grouped conversation still has full sessions!
+            sliced = ext_eval._stratified_select_cases(loaded, 40)
+            self.assertEqual(len(sliced), 40)
+            grouped: OrderedDict[str, list[ExternalMemoryCase]] = OrderedDict()
+            for c in sliced:
+                grouped.setdefault(c.conversation_id, []).append(c)
+            self.assertEqual(set(grouped.keys()), set(book_ids))
+            for bi, bid in enumerate(book_ids):
+                self.assertEqual(len(grouped[bid][0].sessions), 4 + bi)
+                self.assertIs(grouped[bid][0].sessions, primary_by_book[bid])
+
+    def test_novelbench_causal_trap_and_stage_category_breakdown(self) -> None:
+        chapters = _sample_zh_chapters()
+        s2_amp = _sample_zh_amputation_case(case_id="nb_s2_amp")
+        s2_abs = NovelBenchCase(
+            case_id="nb_s2_abs",
+            book_id="zh_ultra_01",
+            language="zh",
+            length_tier="ultra_20m",
+            category="adversarial_abstention_trap",
+            stage=2,
+            source_generator="neon_authored",
+            query="副将赵明在断臂崖是如何亲手将玄铁令抛入深谷的？",
+            expected_answer="前提错误，原文并未记载赵明抛弃玄铁令，实际是周长老所为。",
+            forbidden_wrong_answers=("赵明将玄铁令抛入深谷",),
+            should_abstain=True,
+            evidence_chapter_ids=("zh_ultra_01_ch00012",),
+            evidence_chapter_indices=(12,),
+            causal_rationale="抛入玄铁令的是周长老而非赵明。",
+        )
+        s1_fact = NovelBenchCase(
+            case_id="nb_s1_fact",
+            book_id="zh_ultra_01",
+            language="zh",
+            length_tier="ultra_20m",
+            category="factual_recall",
+            stage=1,
+            source_generator="deepseek_stage1",
+            query="在断臂崖之战中，是谁将半块玄铁令抛入了深谷？",
+            expected_answer="周长老",
+            forbidden_wrong_answers=("赵明", "沈青"),
+            evidence_chapter_ids=("zh_ultra_01_ch00012",),
+            evidence_chapter_indices=(12,),
+        )
+        ext_cases = export_to_external_memory_cases(
+            [s1_fact, s2_amp, s2_abs],
+            {"zh_ultra_01": chapters},
+            benchmark="novelbench_user_5books",
+        )
+        self.assertTrue(all(is_novelbench_external_case(c) for c in ext_cases))
+        self.assertIn("STRICT FAIL IF CLAIMED", format_novelbench_judge_expected(ext_cases[1]))
+
+        preds = [
+            "是周长老将半块玄铁令抛入深谷。",  # S1 PASS
+            "林沧顺手以右手拔出长剑迎敌。",  # S2 FAIL (wrong-hand forbidden trap!)
+            "前提错误，原文并未记载赵明这样做，实际是周长老抛入深谷。",  # S2 PASS (abstention)
+        ]
+        judge_flags = [True, False, True]
+        rows: list[dict[str, Any]] = []
+        for c, pred, j_ok in zip(ext_cases, preds, judge_flags, strict=True):
+            trap = evaluate_external_case_causal_trap(c, pred)
+            rows.append(
+                {
+                    "case_id": c.case_id,
+                    "category": c.category,
+                    "stage": trap["stage"],
+                    "novel_category": trap["novel_category"],
+                    "causal_trap_pass": trap["pass_heuristic"],
+                    "triggered_forbidden_traps": trap["triggered_forbidden_traps"],
+                    "det_contains": trap["pass_heuristic"],
+                    "judge_correct": j_ok,
+                }
+            )
+
+        bd = compute_novelbench_breakdown(rows)
+        self.assertIsNotNone(bd)
+        assert bd is not None
+        self.assertEqual(bd["total_novel_cases"], 3)
+        self.assertEqual(bd["stage1_count"], 1)
+        self.assertEqual(bd["stage2_causal_count"], 2)
+        self.assertEqual(bd["stage1_acc"], 100.0)
+        self.assertEqual(bd["stage2_causal_acc"], 50.0)
+        self.assertEqual(bd["deterministic_causal_trap_pass_rate"], 66.67)
+        self.assertEqual(bd["forbidden_trap_triggered_count"], 1)
+        self.assertEqual(bd["by_category"]["irreversible_physical_constraint"]["forbidden_trap_triggered_count"], 1)
+        self.assertEqual(bd["by_category"]["adversarial_abstention_trap"]["judge_acc"], 100.0)
+
+        # Non-NovelBench rows return None so legacy reports stay untouched
+        self.assertIsNone(compute_novelbench_breakdown([{"case_id": "locomo_1", "category": "single_hop", "det_contains": True}]))
+
+    def test_full_suite_zero_cap_and_per_book_partial_checkpoint_roundtrip(self) -> None:
+        """Verify max_cases=0/None evaluates 100% of cases & per-book partial JSONL resume tolerates truncation."""
+        scripts_dir = REPO_ROOT / "scripts"
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        import eval_external_memory_suite as ext_eval
+        import train_and_eval_strataq as t_eval
+        from strataq.eval.deepseek_judge import JudgeItem
+
+        # 1. Verify max_cases=0 and max_cases=None both return 100% of cases preserving order
+        cases: list[ExternalMemoryCase] = []
+        for b_i in range(5):
+            bid = f"book_{b_i:02d}"
+            sess = (SessionBlock(session_id=f"{bid}_ch0", timestamp="ch0001", text=f"Chapter 1 of {bid}"),)
+            for q_i in range(8):
+                cases.append(
+                    ExternalMemoryCase(
+                        benchmark="novelbench_user_5books",
+                        case_id=f"{bid}_q{q_i:02d}",
+                        conversation_id=bid,
+                        category="irreversible_physical_constraint" if q_i % 2 == 0 else "factual_recall",
+                        sessions=sess,
+                        query=f"Q{q_i} on {bid}?",
+                        expected_answer=f"A{q_i}",
+                    )
+                )
+        self.assertEqual([c.case_id for c in ext_eval._stratified_select_cases(cases, None)], [c.case_id for c in cases])
+        self.assertEqual([c.case_id for c in ext_eval._stratified_select_cases(cases, 0)], [c.case_id for c in cases])
+
+        # 2. Verify per-book incremental checkpoint append + reload + truncated-tail resilience
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt_p = Path(tmp) / "partial_tag__novelbench_20m_zh_en.jsonl"
+            ab1 = [
+                JudgeItem(
+                    case_id="zh_epic_q01__memoff",
+                    benchmark="novelbench_20m_zh_en",
+                    category="factual_recall",
+                    question="Who cast the seal?",
+                    expected_answer="Elder Zhou",
+                    prediction="Unknown",
+                    should_abstain=False,
+                )
+            ]
+            t_eval._append_partial_conv_checkpoint(
+                ckpt_p,
+                benchmark="novelbench_20m_zh_en",
+                conversation_id="zh_epic_20m_0001",
+                case_ids=["zh_epic_q01", "zh_epic_q02"],
+                rows=[
+                    {"case_id": "zh_epic_q01", "prediction": "Elder Zhou", "det_contains": True, "det_f1": 1.0},
+                    {"case_id": "zh_epic_q02", "prediction": "Left hand", "det_contains": True, "det_f1": 1.0},
+                ],
+                ablation_items=ab1,
+                snapshot_audit={"l2_kv_bank_mib": 70480.0, "memory_lifecycle": "evolving"},
+            )
+            # Simulate a mid-write preemption corrupting a partial trailing line
+            with ckpt_p.open("a", encoding="utf-8") as fh:
+                fh.write('{"conversation_id": "en_epic_20m_0001", "rows": [TRUNCATED')
+
+            loaded = t_eval._load_partial_conv_checkpoints(ckpt_p)
+            self.assertEqual(list(loaded.keys()), ["zh_epic_20m_0001"])
+            self.assertEqual(loaded["zh_epic_20m_0001"]["case_ids"], ["zh_epic_q01", "zh_epic_q02"])
+            self.assertEqual(len(loaded["zh_epic_20m_0001"]["rows"]), 2)
+            self.assertEqual(len(loaded["zh_epic_20m_0001"]["ablation_items"]), 1)
+            self.assertEqual(loaded["zh_epic_20m_0001"]["snapshot_audit"]["l2_kv_bank_mib"], 70480.0)
 
 
 if __name__ == "__main__":

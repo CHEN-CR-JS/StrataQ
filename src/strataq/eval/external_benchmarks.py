@@ -27,8 +27,10 @@ from typing import Any, Final
 
 __all__ = [
     "BENCHMARK_COMPETITOR_BASELINES",
+    "BENCHMARK_FILENAME_REGISTRY",
     "EXTERNAL_BENCHMARK_NAMES",
     "ExternalMemoryCase",
+    "NOVEL_BENCHMARK_NAMES",
     "SessionBlock",
     "extract_eval_leakage_blacklist",
     "load_beam_parquet_cases",
@@ -38,6 +40,7 @@ __all__ = [
     "normalize_locomo_records",
     "normalize_longmemeval_records",
     "normalize_personamem_records",
+    "resolve_benchmark_path",
     "save_external_cases_jsonl",
     "stage_all_external_benchmarks",
 ]
@@ -49,6 +52,37 @@ EXTERNAL_BENCHMARK_NAMES: Final[tuple[str, ...]] = (
     "halumem",
     "beam",
 )
+
+NOVEL_BENCHMARK_NAMES: Final[tuple[str, ...]] = (
+    "novelbench_user_5books",
+    "novelbench_20m_zh_en",
+)
+
+# Canonical benchmark -> candidate filename order in local/Drive `benchmarks/` directories
+BENCHMARK_FILENAME_REGISTRY: Final[dict[str, tuple[str, ...]]] = {
+    "locomo": ("locomo_eval.jsonl", "locomo_eval.jsonl.gz"),
+    "longmemeval_s": ("longmemeval_s_eval.jsonl", "longmemeval_s_eval.jsonl.gz"),
+    "personamem_v2": ("personamem_v2_eval.jsonl", "personamem_v2_eval.jsonl.gz"),
+    "halumem": ("halumem_eval.jsonl", "halumem_eval.jsonl.gz"),
+    "beam": ("beam_eval.jsonl", "beam_eval.jsonl.gz"),
+    "beam_1m": ("beam_1m_eval.jsonl.gz", "beam_1m_eval.jsonl"),
+    "beam_10m": ("beam_10m_eval.jsonl.gz", "beam_10m_eval.jsonl"),
+    "private_personal": ("private_personal_eval.jsonl", "private_personal_eval.jsonl.gz"),
+    "novelbench_user_5books": (
+        "novelbench_user_5books_eval.jsonl.gz",
+        "novelbench_user_5books_eval.jsonl",
+    ),
+    "novelbench_20m_zh_en": (
+        "novelbench_20m_zh_en_eval.jsonl.gz",
+        "novelbench_20m_zh_en_eval.jsonl",
+    ),
+    "strataq_novelbench_20m": (
+        "strataq_novelbench_20m_eval.jsonl.gz",
+        "strataq_novelbench_20m_eval.jsonl",
+        "novelbench_20m_zh_en_eval.jsonl.gz",
+        "novelbench_20m_zh_en_eval.jsonl",
+    ),
+}
 
 # Published competitor baselines (for transparent comparison tables in reports)
 BENCHMARK_COMPETITOR_BASELINES: Final[dict[str, dict[str, float]]] = {
@@ -860,21 +894,91 @@ def load_beam_parquet_cases(
     return cases
 
 
+def resolve_benchmark_path(bench_dir: str | Path, bench_name: str) -> Path | list[Path] | None:
+    """Resolve a benchmark name (including NovelBench `.jsonl.gz` files and BEAM parquet shards)."""
+    bdir = Path(bench_dir)
+    key = str(bench_name).strip()
+    if not key:
+        return None
+    candidates: list[str] = list(BENCHMARK_FILENAME_REGISTRY.get(key, ()))
+    for fallback in (f"{key}_eval.jsonl", f"{key}_eval.jsonl.gz", f"{key}.jsonl.gz", f"{key}.jsonl"):
+        if fallback not in candidates:
+            candidates.append(fallback)
+    for fname in candidates:
+        cand = bdir / fname
+        if cand.is_file():
+            return cand
+    pq_matches = sorted(bdir.glob(f"{key}*.parquet"))
+    if pq_matches:
+        return pq_matches
+    return None
+
+
 def load_external_cases_jsonl(path: str | Path, *, limit: int | None = None) -> list[ExternalMemoryCase]:
-    """Load normalized ``ExternalMemoryCase`` records from ``.jsonl`` or ``.jsonl.gz``."""
+    """Load normalized ``ExternalMemoryCase`` records from ``.jsonl`` or ``.jsonl.gz``.
+
+    Supports zero-duplication multi-case files (e.g. ``novelbench_user_5books_eval.jsonl.gz``)
+    where full-book ``sessions`` are serialized once on the primary row of each ``conversation_id``
+    and omitted (``sessions: []``) on subsequent rows: caches the first non-empty immutable
+    ``tuple[SessionBlock, ...]`` per ``conversation_id`` and shares that exact tuple reference
+    across all empty-``sessions`` rows (zero extra RAM, safe under arbitrary stratified slicing).
+    """
     import gzip
 
     in_path = Path(path)
     out: list[ExternalMemoryCase] = []
+    sessions_by_conv: dict[str, tuple[SessionBlock, ...]] = {}
+    pending_refs: list[tuple[int, str]] = []
     opener = gzip.open if in_path.name.endswith(".gz") else open
     with opener(in_path, "rt", encoding="utf-8") as fh:
         for line in fh:
             s = line.strip()
             if not s:
                 continue
-            out.append(ExternalMemoryCase.from_dict(json.loads(s)))
+            case = ExternalMemoryCase.from_dict(json.loads(s))
+            if case.sessions:
+                if case.conversation_id not in sessions_by_conv:
+                    sessions_by_conv[case.conversation_id] = case.sessions
+                out.append(case)
+            else:
+                ref_id = str(case.metadata.get("sessions_shared_with_conversation_id") or case.conversation_id)
+                shared = sessions_by_conv.get(ref_id)
+                if shared is not None:
+                    out.append(
+                        ExternalMemoryCase(
+                            benchmark=case.benchmark,
+                            case_id=case.case_id,
+                            conversation_id=case.conversation_id,
+                            category=case.category,
+                            sessions=shared,
+                            query=case.query,
+                            expected_answer=case.expected_answer,
+                            should_abstain=case.should_abstain,
+                            question_date=case.question_date,
+                            metadata=case.metadata,
+                        )
+                    )
+                else:
+                    pending_refs.append((len(out), ref_id))
+                    out.append(case)
             if limit is not None and len(out) >= limit:
                 break
+    for idx, ref_id in pending_refs:
+        shared = sessions_by_conv.get(ref_id)
+        if shared is not None:
+            case = out[idx]
+            out[idx] = ExternalMemoryCase(
+                benchmark=case.benchmark,
+                case_id=case.case_id,
+                conversation_id=case.conversation_id,
+                category=case.category,
+                sessions=shared,
+                query=case.query,
+                expected_answer=case.expected_answer,
+                should_abstain=case.should_abstain,
+                question_date=case.question_date,
+                metadata=case.metadata,
+            )
     return out
 
 

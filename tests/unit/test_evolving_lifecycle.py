@@ -1049,6 +1049,145 @@ class TestStrataQMemoryAutoProfilePurePython(unittest.TestCase):
         self.assertEqual([int(r["recent_full_horizon_tokens"]) for r in sweep_b], [131_072, 250_000, 524_288, 1_048_576])
         self.assertIn(54_784, [int(r["l1_token_budget"]) for r in sweep_a])
 
+    def test_bank_release_reclaims_all_tensor_references_between_books(self) -> None:
+        """Verify StrataQL2PageBank.release() drops all pages, routing indices, and linear caches."""
+        pages = [_make_stub_page(i, token_len=256, kv_bytes_each=1024 * 1024) for i in range(4)]
+        bank = _make_stub_bank(pages, lifecycle="evolving")
+        bank.sys_cache = object()
+        bank.latest_linear_recurrent = {0: {0: _ByteStubTensor((4, 4), elem_bytes=2)}}
+        bank.latest_linear_conv = {0: {0: _ByteStubTensor((4, 4), elem_bytes=2)}}
+        bank.latest_linear_cum = {0: 1024}
+        bank.flat_emb_q = _ByteStubTensor((128, 8), elem_bytes=1)
+        bank.flat_emb_sc = _ByteStubTensor((128,), elem_bytes=2)
+        bank.flat_ctx_norm = _ByteStubTensor((16, 8), elem_bytes=2)
+
+        self.assertGreater(bank.total_kv_mib(), 7.5)
+        self.assertGreater(bank.total_routing_mib(), 0.0)
+
+        bank.release()
+        self.assertEqual(len(bank.pages), 0)
+        self.assertEqual(bank.total_kv_mib(), 0.0)
+        self.assertEqual(bank.total_routing_mib(), 0.0)
+        self.assertIsNone(bank.sys_cache)
+        self.assertEqual(bank.latest_linear_recurrent, {})
+        self.assertEqual(bank.latest_linear_conv, {})
+        self.assertEqual(bank.latest_linear_cum, {})
+        self.assertIsNone(bank.flat_emb_q)
+        self.assertIsNone(bank.flat_emb_sc)
+        self.assertIsNone(bank.flat_ctx_norm)
+
+    def test_max_l2_kv_mib_ceiling_prevents_premature_2page_stage_b_eviction(self) -> None:
+        """Verify 4096 MiB triggers over_budget Stage-B on 2-page clusters, while 32768/81920 MiB protect them."""
+        # Two superseded-cluster pages totaling ~6000 MiB (simulating a single 4M-5M novel book in L2)
+        p0 = _make_stub_page(
+            0,
+            token_len=3072,
+            kv_bytes_each=1536 * 1024 * 1024,  # 1.5 GiB K + 1.5 GiB V = 3.0 GiB
+            tier_state=1,
+            topic_cluster_id=0,
+            superseded_by_page=1,
+            version_generation=1,
+        )
+        p1 = _make_stub_page(
+            1,
+            token_len=3072,
+            kv_bytes_each=1536 * 1024 * 1024,  # 3.0 GiB -> bank total = 6.0 GiB (6144 MiB)
+            tier_state=0,
+            topic_cluster_id=0,
+            superseded_by_page=-1,
+            version_generation=2,
+        )
+        bank = _make_stub_bank([p0, p1], lifecycle="evolving")
+        self.assertAlmostEqual(bank.total_kv_mib(), 6144.0, places=1)
+
+        cfg_default = l2.EvolvingConsolidationConfig(
+            lifecycle="evolving", max_l2_kv_mib=4096.0, recent_full_horizon_tokens=0
+        )
+        cfg_32g = l2.EvolvingConsolidationConfig(
+            lifecycle="evolving", max_l2_kv_mib=32768.0, recent_full_horizon_tokens=0
+        )
+        cfg_80g = l2.EvolvingConsolidationConfig(
+            lifecycle="evolving", max_l2_kv_mib=81920.0, recent_full_horizon_tokens=0
+        )
+        # Under 4096 MiB ceiling, 2-page cluster is forced into Stage-B prematurely!
+        self.assertEqual(bank._pending_stage_b_cluster_ids(cfg_default), [0])
+        # Under 32 GiB / 80 GiB ceiling, 2-page cluster is cleanly preserved (< min_versions_for_changelog=3)
+        self.assertEqual(bank._pending_stage_b_cluster_ids(cfg_32g), [])
+        self.assertEqual(bank._pending_stage_b_cluster_ids(cfg_80g), [])
+
+    def test_stage_a_neighbor_fanout_cap_prevents_quadratic_blowup_on_homogeneous_epic(self) -> None:
+        """Verify Stage A caps per-page neighbors at <=8 while still clustering homogeneous narrative pages cleanly."""
+        n_hom = 12
+        pages: list[l2.StrataQL2Page] = []
+        for i in range(n_hom):
+            pg = _make_stub_page(i, token_len=128, kv_bytes_each=64 * 1024)
+            # Same contextual vector & entity sketch for all 12 pages (> max_neighbors_per_page=8!)
+            pg.win_ctx_q = _MiniTensor([[1.0, 0.0, 0.0, 0.0]])
+            pg.win_ctx_sc = _MiniTensor([1.0])
+            pg.emb_sketch_q = _MiniTensor([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]])
+            pg.emb_sketch_sc = _MiniTensor([1.0, 1.0])
+            pages.append(pg)
+        # Add 2 distinct orthogonal distractor pages so whitening does not collapse
+        for j in range(2):
+            pg = _make_stub_page(n_hom + j, token_len=128, kv_bytes_each=64 * 1024)
+            pg.win_ctx_q = _MiniTensor([[0.0, 0.0, 1.0, 0.0] if j == 0 else [0.0, 0.0, 0.0, 1.0]])
+            pg.win_ctx_sc = _MiniTensor([1.0])
+            pg.emb_sketch_q = _MiniTensor([[0.0, 0.0, 1.0, 0.0]])
+            pg.emb_sketch_sc = _MiniTensor([1.0])
+            pages.append(pg)
+
+        bank = _make_stub_bank(pages, lifecycle="evolving")
+        bank.ctx_proj = _MiniTensor([[1.0, 0.0, 0.0, 0.0]])
+        bank.emb_proj = _MiniTensor([[1.0, 0.0, 0.0, 0.0]])
+
+        def _fake_deq(q: Any, sc: Any, dtype: Any = None, device: Any = None) -> _MiniTensor:
+            _ = sc, dtype, device
+            return q if isinstance(q, _MiniTensor) else _MiniTensor(q)
+
+        def _fake_thin(pg: l2.StrataQL2Page, **kwargs: Any) -> int:
+            _ = kwargs
+            pg.tier_state = 1
+            return 1024
+
+        captured_pairs: list[tuple[int, int]] = []
+        orig_uf = l2._cluster_pages_union_find
+
+        def _spy_uf(n: int, pairs: list[tuple[int, int]], cids: list[int], elig: list[bool]) -> list[list[int]]:
+            captured_pairs.extend(pairs)
+            return orig_uf(n, pairs, cids, elig)
+
+        fake_nn_f = type("_FakeTorchNNF", (), {"normalize": staticmethod(_MiniF.normalize)})()
+        fake_torch_nn = type("_FakeTorchNN", (), {"functional": fake_nn_f})()
+        fake_torch_root = type("_FakeTorchRoot", (), {"nn": fake_torch_nn})()
+        ecfg = l2.EvolvingConsolidationConfig(
+            lifecycle="evolving",
+            recent_full_horizon_tokens=0,
+            protect_negations=False,
+        )
+        with (
+            mock.patch.object(l2, "require_torch", return_value=_MiniTorch),
+            mock.patch.object(l2, "dequantize_tensor_int8", side_effect=_fake_deq),
+            mock.patch.object(l2, "thin_page_to_anchor_groups", side_effect=_fake_thin),
+            mock.patch.object(l2, "_cluster_pages_union_find", side_effect=_spy_uf),
+            mock.patch.object(bank, "build_flat_routing_index", return_value=None),
+            mock.patch.dict(
+                sys.modules,
+                {"torch": fake_torch_root, "torch.nn": fake_torch_nn, "torch.nn.functional": fake_nn_f},
+            ),
+        ):
+            res = l2.apply_stage_a_tensor_delta_thinning(bank, input_device="cpu", cfg=ecfg)
+
+        # Every homogeneous page i has at most 8 outgoing edges (not n_hom-1=11!), proving O(N) bound!
+        per_src: dict[int, int] = {}
+        for i, j in captured_pairs:
+            self.assertLess(i, j)
+            per_src[i] = per_src.get(i, 0) + 1
+        self.assertTrue(per_src)
+        self.assertLessEqual(max(per_src.values()), 8)
+        # All 11 superseded homogeneous pages still cleanly thinned, head page 11 preserved verbatim!
+        self.assertEqual(res["thinned_pages"], n_hom - 1)
+        self.assertEqual(bank.pages[n_hom - 1].tier_state, 0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

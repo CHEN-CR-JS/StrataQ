@@ -590,18 +590,12 @@ def _run_live_gpu_sweep(args: argparse.Namespace) -> dict[str, Any]:
     )
 
     # Locate benchmark dataset
+    from strataq.eval.external_benchmarks import resolve_benchmark_path
+
     bench_dir = Path(args.benchmarks_dir)
     bname = str(args.benchmark).strip()
-    fp: Any = bench_dir / f"{bname}_eval.jsonl"
-    if not fp.is_file():
-        fp_gz = bench_dir / f"{bname}_eval.jsonl.gz"
-        if fp_gz.is_file():
-            fp = fp_gz
-        else:
-            pq_matches = sorted(bench_dir.glob(f"{bname}*.parquet"))
-            if pq_matches:
-                fp = pq_matches
-    if isinstance(fp, Path) and not fp.is_file():
+    fp: Any = resolve_benchmark_path(bench_dir, bname)
+    if fp is None or (isinstance(fp, Path) and not fp.is_file()):
         raise FileNotFoundError(f"Benchmark file not found for {bname!r} under {bench_dir}")
 
     if isinstance(fp, list) or str(fp).endswith(".parquet"):
@@ -681,17 +675,18 @@ def _run_live_gpu_sweep(args: argparse.Namespace) -> dict[str, Any]:
     input_device = sq._infer_backbone_input_device(backbone, torch)
     base_banks: dict[str, tuple[Any, int, float]] = {}
     max_conv_chars = max(
-        (sum(len(s.text) for s in conv_cases[0].sessions) for conv_cases in grouped.values()),
+        (sum(len(s.text) for s in next((x for x in conv_cases if x.sessions), conv_cases[0]).sessions) for conv_cases in grouped.values()),
         default=0,
     )
     need_base_verbatim = (not args.skip_sweep_a) or (max_conv_chars <= 2_500_000)
     if need_base_verbatim:
         for conv_i, (conv_id, conv_cases) in enumerate(grouped.items(), start=1):
+            sess_holder = next((x for x in conv_cases if x.sessions), conv_cases[0])
             _log(f"[Commit {conv_i}/{len(grouped)}] Encoding conversation {conv_id} ONCE into StrataQL2PageBank...")
             bank, h_tok, c_ms = commit_sessions_to_strataq_bank(
                 backbone,
                 tokenizer,
-                conv_cases[0].sessions,
+                sess_holder.sessions,
                 input_device=input_device,
                 max_page_tokens=int(args.l2_page_tokens),
                 force_rope_mode="rerotate",
@@ -854,10 +849,11 @@ def _run_live_gpu_sweep(args: argparse.Namespace) -> dict[str, Any]:
                         g_size=g_size,
                     )
                 else:
+                    sess_holder = next((x for x in conv_cases if x.sessions), conv_cases[0])
                     trial_b, h_tok, c_ms = commit_sessions_to_strataq_bank(
                         backbone,
                         tokenizer,
-                        conv_cases[0].sessions,
+                        sess_holder.sessions,
                         input_device=input_device,
                         max_page_tokens=int(args.l2_page_tokens),
                         adapter=adapter,

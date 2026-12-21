@@ -124,7 +124,7 @@ STATE_CHANGE_ANCHOR_TYPES: Final[tuple[str, ...]] = (
 )
 
 DEFAULT_DEEPSEEK_BASE_URL: Final[str] = "https://api.deepseek.com"
-DEFAULT_DEEPSEEK_MODEL: Final[str] = "deepseek-flash"
+DEFAULT_DEEPSEEK_MODEL: Final[str] = "deepseek-chat"
 DEFAULT_QWEN4_EOS_ID: Final[int] = 248046
 RETRYABLE_HTTP_CODES: Final[frozenset[int]] = frozenset({408, 429, 500, 502, 503, 504})
 
@@ -2542,8 +2542,9 @@ class DeepSeekNovelExtractor:
             raise RuntimeError("DeepSeek API key missing (pass --deepseek-key-file or set DEEPSEEK_API_KEY)")
 
         url = f"{self.base_url}/chat/completions"
-        disable_thinking = True
-        max_tokens = 1800
+        use_json_mode = True
+        disable_thinking = "flash" in self.model.lower() or "reasoner" in self.model.lower()
+        max_tokens = 3072
         active_model = self.model
         last_err = ""
 
@@ -2557,6 +2558,8 @@ class DeepSeekNovelExtractor:
                 "temperature": 0.2,
                 "max_tokens": max_tokens,
             }
+            if use_json_mode:
+                body["response_format"] = {"type": "json_object"}
             if disable_thinking:
                 body["thinking"] = {"type": "disabled"}
 
@@ -2594,17 +2597,23 @@ class DeepSeekNovelExtractor:
                 if "model" in err_txt and ("not exist" in err_txt or "not found" in err_txt or "invalid" in err_txt):
                     _log(f"DeepSeek model {active_model!r} unavailable ({status}); falling back to 'deepseek-chat'")
                     active_model = "deepseek-chat"
+                    disable_thinking = False
                     continue
 
-            if status == 400 and disable_thinking:
-                disable_thinking = False
-                max_tokens = max(max_tokens, 2400)
+            if status == 400 and (disable_thinking or use_json_mode):
+                if disable_thinking:
+                    disable_thinking = False
+                else:
+                    use_json_mode = False
+                max_tokens = max(max_tokens, 3584)
                 continue
 
             if status == 200:
                 try:
                     data = json.loads(raw.decode("utf-8"))
-                    msg = data["choices"][0]["message"]
+                    choice = data["choices"][0]
+                    msg = choice["message"]
+                    finish_reason = str(choice.get("finish_reason") or "")
                 except (UnicodeDecodeError, json.JSONDecodeError, KeyError, IndexError, TypeError) as parse_exc:
                     last_err = f"Malformed 200 payload: {parse_exc}"
                     if attempt + 1 < self.max_retries:
@@ -2617,7 +2626,19 @@ class DeepSeekNovelExtractor:
                     self.total_api_calls += 1
                     self.total_prompt_tokens += int(usage.get("prompt_tokens") or 0)
                     self.total_completion_tokens += int(usage.get("completion_tokens") or 0)
-                return _parse_json_object_tolerant(content)
+                if (not content or finish_reason == "length") and attempt + 1 < self.max_retries:
+                    # Reasoning or long JSON hit max_tokens; switch to deepseek-chat / bump tokens and retry!
+                    max_tokens = min(4096, max_tokens + 1024)
+                    if active_model != "deepseek-chat":
+                        active_model = "deepseek-chat"
+                        disable_thinking = False
+                    continue
+                parsed = _parse_json_object_tolerant(content)
+                if not parsed.get("stage1_candidates") and not parsed.get("state_change_anchors") and attempt + 1 < self.max_retries:
+                    last_err = f"Unparseable/empty JSON content (finish={finish_reason}, len={len(content)})"
+                    time.sleep(1.0)
+                    continue
+                return parsed
 
             last_err = f"HTTP {status}: {raw[:240].decode('utf-8', errors='replace')}"
             if status in RETRYABLE_HTTP_CODES and attempt + 1 < self.max_retries:
@@ -2991,7 +3012,15 @@ def run_stage1_deepseek_extraction_and_packets(
                 cat = str(raw_q.get("category") or "factual_recall").strip()
                 if cat not in STAGE1_DEEPSEEK_CATEGORIES:
                     cat = "factual_recall"
-                ev_quote = str(raw_q.get("evidence_quote") or "").strip()
+                raw_eqs = raw_q.get("evidence_quotes")
+                ev_quotes: list[str] = []
+                if isinstance(raw_eqs, (list, tuple)):
+                    ev_quotes = [str(x).strip() for x in raw_eqs if str(x).strip()]
+                elif isinstance(raw_eqs, str) and raw_eqs.strip():
+                    ev_quotes = [raw_eqs.strip()]
+                ev_single = str(raw_q.get("evidence_quote") or "").strip()
+                if ev_single and ev_single not in ev_quotes:
+                    ev_quotes.append(ev_single)
                 case_dict: dict[str, Any] = {
                     "case_id": f"{book.book_id}_s1_ch{ch.chapter_index:05d}_q{q_i:02d}",
                     "book_id": book.book_id,
@@ -3010,7 +3039,7 @@ def run_stage1_deepseek_extraction_and_packets(
                     "outdated_fact": (str(raw_q["outdated_fact"]).strip() if raw_q.get("outdated_fact") else None),
                     "evidence_chapter_ids": [ch.chapter_id],
                     "evidence_chapter_indices": [ch.chapter_index],
-                    "evidence_quotes": [ev_quote] if ev_quote else [],
+                    "evidence_quotes": ev_quotes,
                     "target_chapter_id": ch.chapter_id,
                     "target_chapter_index": ch.chapter_index,
                     "cutoff_chapter_index": None,
@@ -3235,8 +3264,25 @@ def upload_outputs_to_drive(
 
     pkt_dir = output_dir / "neon_audit_packets"
     if pkt_dir.is_dir() and packets_folder_id:
-        for p in sorted(pkt_dir.glob("*.json")):
-            _sync_one(p, packets_folder_id, "application/json")
+        pkt_paths = sorted(pkt_dir.glob("*.json"))
+        up_lock = threading.Lock()
+
+        def _sync_pkt(p: Path) -> None:
+            drive.token_store.maybe_reload_token()
+            if resume:
+                ex = drive.find_file_in_folder(packets_folder_id, p.name)
+                if ex is not None and ex.size == p.stat().st_size:
+                    with up_lock:
+                        skipped.append(p.name)
+                    return
+            res = drive.upload_file_resumable(p, packets_folder_id, mime_type="application/json")
+            with up_lock:
+                uploaded.append(f"{res.remote_name} ({res.remote_bytes} B)")
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            futs = [pool.submit(_sync_pkt, p) for p in pkt_paths]
+            for fut in concurrent.futures.as_completed(futs):
+                fut.result()
 
     return {"uploaded_count": len(uploaded), "skipped_count": len(skipped), "uploaded_sample": uploaded[:20]}
 
@@ -3359,11 +3405,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.dry_run:
             books = build_dry_run_fixture_books(tokenizer)
         elif args.phase == "stage1_qa_only":
-            # Pull prior split_manifest.json + eval_novels/*.jsonl.gz from Drive if not already local
-            if drive is not None and not (out_dir / "split_manifest.json").is_file() and args.drive_novels_folder_id:
-                rf_man = drive.find_file_in_folder(args.drive_novels_folder_id, "split_manifest.json")
-                if rf_man is not None:
-                    drive.download_file_ranged(rf_man, out_dir / "split_manifest.json", num_streams=1)
+            # Pull prior split_manifest.json + train_manifest.json + build_summary.json + eval_novels/*.jsonl.gz from Drive
+            if drive is not None and args.drive_novels_folder_id:
+                for mf_name in ("split_manifest.json", "train_manifest.json", "build_summary.json"):
+                    if not (out_dir / mf_name).is_file():
+                        rf_m = drive.find_file_in_folder(args.drive_novels_folder_id, mf_name)
+                        if rf_m is not None:
+                            drive.download_file_ranged(rf_m, out_dir / mf_name, num_streams=1)
             if drive is not None and args.drive_eval_novels_folder_id:
                 eval_dir = out_dir / "eval_novels"
                 eval_dir.mkdir(parents=True, exist_ok=True)
@@ -3471,11 +3519,20 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         # Strict book/author/series disjoint 70/30 split (unless reloaded eval-only)
         if reloaded_eval_only:
-            disjoint_audit = {"clean": True, "reloaded_eval_only": True, "eval_books": len(books)}
+            prior_summary: dict[str, Any] = {}
+            if (out_dir / "build_summary.json").is_file():
+                with contextlib.suppress(Exception):
+                    prior_summary = json.loads((out_dir / "build_summary.json").read_text(encoding="utf-8"))
+            disjoint_audit = prior_summary.get("disjointness_audit") or {
+                "clean": True,
+                "reloaded_eval_only": True,
+                "eval_books": len(books),
+            }
             train_books: list[NormalizedBook] = []
             eval_books = books
-            corpus_stats = compute_corpus_stats(books)
+            corpus_stats = prior_summary.get("corpus_stats") or compute_corpus_stats(books)
             eval_files = sorted((out_dir / "eval_novels").glob("*.jsonl.gz"))
+            train_summary = prior_summary.get("train_corpus_summary") or {}
         else:
             disjoint_audit = assign_disjoint_train_eval_split(
                 books,
@@ -3514,7 +3571,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 eval_books, max_books_per_lang=int(args.max_qa_eval_books_per_lang)
             )
             eval_files = save_eval_novels_jsonl_gz(eval_books, out_dir, per_book_selected=qa_target_books)
-        train_summary: dict[str, Any] = {}
+        if not reloaded_eval_only:
+            train_summary = {}
         if args.phase in ("full", "harvest_only"):
             train_summary = build_novel_train_corpus_gz(
                 train_books,
@@ -3538,6 +3596,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             train_b_ids = sorted(b.book_id for b in train_books)
             train_a_ids = sorted({b.author_id for b in train_books})
+            if reloaded_eval_only and (out_dir / "train_manifest.json").is_file():
+                with contextlib.suppress(Exception):
+                    tm = json.loads((out_dir / "train_manifest.json").read_text(encoding="utf-8"))
+                    train_b_ids = sorted(set(tm.get("book_ids") or ()))
+                    train_a_ids = sorted(set(tm.get("author_ids") or ()))
             stage1_summary = run_stage1_deepseek_extraction_and_packets(
                 eval_books,
                 extractor,
@@ -3573,7 +3636,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 drive=drive,
                 output_dir=out_dir,
                 novels_folder_id=args.drive_novels_folder_id,
-                eval_novels_folder_id=args.drive_eval_novels_folder_id,
+                eval_novels_folder_id="" if reloaded_eval_only else args.drive_eval_novels_folder_id,
                 packets_folder_id=args.drive_packets_folder_id,
                 resume=bool(args.resume),
             )

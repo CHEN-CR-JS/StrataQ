@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import gc
 import gzip
 import importlib
 import json
@@ -37,7 +38,7 @@ import re
 import sys
 import time
 from collections import OrderedDict, deque
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -52,12 +53,20 @@ from strataq.config import StrataQConfig  # noqa: E402
 from strataq.eval.deepseek_judge import DeepSeekJudge, JudgeItem  # noqa: E402
 from strataq.eval.external_benchmarks import (  # noqa: E402
     BENCHMARK_COMPETITOR_BASELINES,
+    BENCHMARK_FILENAME_REGISTRY,
     EXTERNAL_BENCHMARK_NAMES,
     ExternalMemoryCase,
     load_beam_parquet_cases,
     load_external_cases_jsonl,
+    resolve_benchmark_path,
 )
 from strataq.eval.metrics import token_f1  # noqa: E402
+from strataq.eval.novel_causal_bench import (  # noqa: E402
+    compute_novelbench_breakdown,
+    evaluate_external_case_causal_trap,
+    format_novelbench_judge_expected,
+    is_novelbench_external_case,
+)
 from strataq.memory.qsa_l2_page_bank import (  # noqa: E402
     DEFAULT_L1_PAGE_BUDGET,
     DEFAULT_L2_PAGE_TOKENS,
@@ -1053,8 +1062,76 @@ def _generate_batch_with_strataq(
 
 
 # ---------------------------------------------------------------------------
-# Evaluation Mode
+# Evaluation Mode (with Per-Book / Per-Conversation Incremental Checkpointing)
 # ---------------------------------------------------------------------------
+
+
+def _load_partial_conv_checkpoints(path: Path) -> dict[str, dict[str, Any]]:
+    """Load completed per-conversation checkpoints from a JSONL file (tolerating truncated tail lines)."""
+    records: dict[str, dict[str, Any]] = {}
+    if not path.is_file():
+        return records
+    try:
+        with path.open("r", encoding="utf-8") as fh:
+            for raw_line in fh:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(obj, Mapping):
+                    continue
+                cid = str(obj.get("conversation_id") or "")
+                rows_obj = obj.get("rows")
+                case_ids_obj = obj.get("case_ids")
+                if cid and isinstance(rows_obj, list) and isinstance(case_ids_obj, list):
+                    records[cid] = dict(obj)
+    except OSError:
+        return records
+    return records
+
+
+def _append_partial_conv_checkpoint(
+    path: Path,
+    *,
+    benchmark: str,
+    conversation_id: str,
+    case_ids: Sequence[str],
+    rows: Sequence[Mapping[str, Any]],
+    ablation_items: Sequence[JudgeItem],
+    snapshot_audit: Mapping[str, Any] | None = None,
+) -> None:
+    """Append one completed conversation's predictions to an incremental JSONL checkpoint and flush to disk."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rec: dict[str, Any] = {
+        "benchmark": str(benchmark),
+        "conversation_id": str(conversation_id),
+        "case_ids": [str(cid) for cid in case_ids],
+        "rows": [dict(r) for r in rows],
+        "ablation_items": [
+            {
+                "case_id": it.case_id,
+                "benchmark": it.benchmark,
+                "category": it.category,
+                "question": it.question,
+                "expected_answer": it.expected_answer,
+                "prediction": it.prediction,
+                "should_abstain": bool(it.should_abstain),
+            }
+            for it in ablation_items
+        ],
+    }
+    if snapshot_audit:
+        rec["snapshot_audit"] = dict(snapshot_audit)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        fh.flush()
+        try:
+            os.fsync(fh.fileno())
+        except OSError:
+            pass
 
 
 def evaluate_benchmark_strataq(
@@ -1082,6 +1159,9 @@ def evaluate_benchmark_strataq(
     max_l2_kv_mib: float = 4096.0,
     recent_full_horizon_tokens: int = 250_000,
     eval_batch_size: int = 1,
+    resume_checkpoint_path: Path | None = None,
+    eval_drive: Any | None = None,
+    drive_eval_folder_id: str = "",
 ) -> dict[str, Any]:
     torch = importlib.import_module("torch")
     if isinstance(jsonl_path, list) or str(jsonl_path).endswith(".parquet"):
@@ -1120,12 +1200,63 @@ def evaluate_benchmark_strataq(
     judge_items: list[JudgeItem] = []
     ablation_items: list[JudgeItem] = []
     snapshot_audit: dict[str, Any] = {}
+    resumed_convs = (
+        _load_partial_conv_checkpoints(resume_checkpoint_path) if resume_checkpoint_path is not None else {}
+    )
+    if resumed_convs:
+        _log(
+            f"[{bench_name}] Loaded {len(resumed_convs)} completed conversation checkpoints "
+            f"from {resume_checkpoint_path}"
+        )
     t_bench0 = time.monotonic()
 
     for conv_i, (conv_id, conv_cases) in enumerate(grouped.items(), start=1):
+        expected_cids = [c.case_id for c in conv_cases]
+        saved_conv = resumed_convs.get(conv_id)
+        if (
+            saved_conv is not None
+            and saved_conv.get("case_ids") == expected_cids
+            and len(saved_conv.get("rows") or []) == len(conv_cases)
+        ):
+            saved_rows = list(saved_conv["rows"])
+            for c, saved_r in zip(conv_cases, saved_rows, strict=True):
+                rows.append(saved_r)
+                judge_items.append(
+                    JudgeItem(
+                        case_id=c.case_id,
+                        benchmark=bench_name,
+                        category=c.category,
+                        question=_clean_query_text(c.query),
+                        expected_answer=format_novelbench_judge_expected(c),
+                        prediction=str(saved_r.get("prediction") or ""),
+                        should_abstain=c.should_abstain,
+                    )
+                )
+            for ab_raw in saved_conv.get("ablation_items") or []:
+                if ablation_off_cases > 0 and len(ablation_items) < ablation_off_cases and isinstance(ab_raw, Mapping):
+                    ablation_items.append(
+                        JudgeItem(
+                            case_id=str(ab_raw.get("case_id") or ""),
+                            benchmark=str(ab_raw.get("benchmark") or bench_name),
+                            category=str(ab_raw.get("category") or ""),
+                            question=str(ab_raw.get("question") or ""),
+                            expected_answer=str(ab_raw.get("expected_answer") or ""),
+                            prediction=str(ab_raw.get("prediction") or ""),
+                            should_abstain=bool(ab_raw.get("should_abstain", False)),
+                        )
+                    )
+            if not snapshot_audit and isinstance(saved_conv.get("snapshot_audit"), Mapping):
+                snapshot_audit = dict(saved_conv["snapshot_audit"])
+            _log(
+                f"[{bench_name}] RESUMED conv {conv_i}/{len(grouped)} ({conv_id}, "
+                f"{len(saved_rows)} cases; total {len(rows)}/{len(cases)})"
+            )
+            continue
+
+        sess_holder = next((x for x in conv_cases if x.sessions), conv_cases[0])
         # Estimate raw tokens to decide direct L1 (<= 54.8K: LoCoMo 25K, PersonaMem-v2 34K -> 100% lossless verbatim!)
         # vs StrataQ Hierarchical L1/L2 QSA Page Bank (> 54.8K -> 110K LongMemEval-S up to 10M+ BEAM-10M!)
-        est_chars = sum(len(s.text) for s in conv_cases[0].sessions)
+        est_chars = sum(len(s.text) for s in sess_holder.sessions)
         use_v4_bank = (memory_arch in ("v4", "strataq", "l1l2")) and (
             memory_lifecycle == "evolving" or est_chars > DEFAULT_SINGLE_TIER_INT4_TOKENS * 4.3
         )
@@ -1147,7 +1278,7 @@ def evaluate_benchmark_strataq(
             v4_bank, hist_tokens, commit_ms = commit_sessions_to_strataq_bank(
                 backbone,
                 tokenizer,
-                conv_cases[0].sessions,
+                sess_holder.sessions,
                 input_device=input_device,
                 max_page_tokens=int(l2_page_tokens),
                 force_kv_bits=(int(force_l2_kv_bits) if int(force_l2_kv_bits) in (2, 4) else None),
@@ -1201,7 +1332,7 @@ def evaluate_benchmark_strataq(
             state, hist_tokens, commit_ms = commit_sessions_to_strataq(
                 backbone,
                 tokenizer,
-                conv_cases[0].sessions,
+                sess_holder.sessions,
                 input_device=input_device,
                 adapter=adapter,
                 max_kv_tokens=max_kv_tokens,
@@ -1242,39 +1373,49 @@ def evaluate_benchmark_strataq(
             use_th = _should_use_thinking_strataq(c, thinking_mode, history_tokens=hist_tokens)
             clean_q = _clean_query_text(c.query)
             cat_low = c.category.lower()
+            is_novel_s2 = int(c.metadata.get("stage", 0) or 0) >= 2 or any(
+                k in cat_low for k in ("irreversible", "epistemic", "causal_chain", "alias_evolution", "abstention_trap")
+            )
             case_ans_budget = (
                 max(int(max_new_tokens), 1792)
                 if any(k in cat_low for k in ("summar", "event_order"))
                 else max(int(max_new_tokens), 640)
-                if any(
-                    k in cat_low
-                    for k in (
-                        "instruction_follow",
-                        "preference",
-                        "contradict",
-                        "persona",
-                        "multi_session",
-                        "multi-session",
-                        "open_domain",
-                        "update",
+                if (
+                    is_novel_s2
+                    or any(
+                        k in cat_low
+                        for k in (
+                            "instruction_follow",
+                            "preference",
+                            "contradict",
+                            "persona",
+                            "multi_session",
+                            "multi-session",
+                            "open_domain",
+                            "update",
+                        )
                     )
                 )
                 else int(max_new_tokens)
             )
-            is_hard_reason = c.should_abstain or any(
-                k in cat_low
-                for k in (
-                    "temporal",
-                    "time",
-                    "multi-session",
-                    "multi_session",
-                    "event_order",
-                    "update",
-                    "abstain",
-                    "abstention",
-                    "boundary",
-                    "contradict",
-                    "conflict",
+            is_hard_reason = (
+                c.should_abstain
+                or is_novel_s2
+                or any(
+                    k in cat_low
+                    for k in (
+                        "temporal",
+                        "time",
+                        "multi-session",
+                        "multi_session",
+                        "event_order",
+                        "update",
+                        "abstain",
+                        "abstention",
+                        "boundary",
+                        "contradict",
+                        "conflict",
+                    )
                 )
             )
             eff_reason = "high" if (use_th and is_hard_reason) else ("low" if use_th else "off")
@@ -1373,6 +1514,7 @@ def evaluate_benchmark_strataq(
             for plan_item in case_plans:
                 by_mode.setdefault((plan_item["use_th"], plan_item["eff_reason"]), []).append(plan_item)
 
+            batches_done = 0
             for (grp_use_th, grp_reason), grp_items in by_mode.items():
                 for start_b in range(0, len(grp_items), eff_batch_sz):
                     sub_plans = grp_items[start_b : start_b + eff_batch_sz]
@@ -1412,7 +1554,15 @@ def evaluate_benchmark_strataq(
                         sub_meta, batch_outs, strict=True
                     ):
                         solved_by_idx[orig_idx] = (pred_b, ttft_b, r_stats, c_ret_kv, c_st_mib)
+                    batches_done += 1
+                    if len(case_plans) >= 20 and (batches_done % 4 == 0 or len(solved_by_idx) == len(case_plans)):
+                        _log(
+                            f"[{bench_name}] conv {conv_i}/{len(grouped)} ({conv_id}) "
+                            f"decode progress: {len(solved_by_idx)}/{len(case_plans)} cases"
+                        )
 
+        conv_rows: list[dict[str, Any]] = []
+        conv_ablation_items: list[JudgeItem] = []
         for plan_item in case_plans:
             c = plan_item["case"]
             use_th = plan_item["use_th"]
@@ -1440,58 +1590,94 @@ def evaluate_benchmark_strataq(
                     use_thinking=False,
                     max_new_tokens=64,
                 )
-                ablation_items.append(
-                    JudgeItem(
-                        case_id=f"{c.case_id}__memoff",
-                        benchmark=bench_name,
-                        category=c.category,
-                        question=clean_q,
-                        expected_answer=c.expected_answer,
-                        prediction=pred_off,
-                        should_abstain=False,
-                    )
+                ab_item = JudgeItem(
+                    case_id=f"{c.case_id}__memoff",
+                    benchmark=bench_name,
+                    category=c.category,
+                    question=clean_q,
+                    expected_answer=c.expected_answer,
+                    prediction=pred_off,
+                    should_abstain=False,
                 )
+                ablation_items.append(ab_item)
+                conv_ablation_items.append(ab_item)
 
-            rows.append(
-                {
-                    "case_id": c.case_id,
-                    "conversation_id": conv_id,
-                    "category": c.category,
-                    "should_abstain": c.should_abstain,
-                    "history_tokens": hist_tokens,
-                    "retained_kv_tokens": case_retained_kv,
-                    "commit_ms": round(commit_ms, 1),
-                    "route_ms": route_stats.get("route_ms", 0.0),
-                    "ttft_ms": round(ttft_ms, 1),
-                    "state_mib": case_state_mib,
-                    "l2_kv_mib": l2_kv_mib,
-                    "used_thinking": use_th,
-                    "prediction": pred,
-                    "expected_answer": c.expected_answer,
-                    "det_contains": bool(det_contains),
-                    "det_f1": round(det_f1, 4),
-                    "prediction_without_memory": pred_off,
-                }
-            )
+            row_entry: dict[str, Any] = {
+                "case_id": c.case_id,
+                "conversation_id": conv_id,
+                "category": c.category,
+                "should_abstain": c.should_abstain,
+                "history_tokens": hist_tokens,
+                "retained_kv_tokens": case_retained_kv,
+                "commit_ms": round(commit_ms, 1),
+                "route_ms": route_stats.get("route_ms", 0.0),
+                "ttft_ms": round(ttft_ms, 1),
+                "state_mib": case_state_mib,
+                "l2_kv_mib": l2_kv_mib,
+                "used_thinking": use_th,
+                "prediction": pred,
+                "expected_answer": c.expected_answer,
+                "det_contains": bool(det_contains),
+                "det_f1": round(det_f1, 4),
+                "prediction_without_memory": pred_off,
+            }
+            if is_novelbench_external_case(c):
+                trap_diag = evaluate_external_case_causal_trap(c, pred)
+                row_entry["stage"] = int(trap_diag["stage"])
+                row_entry["novel_category"] = str(trap_diag["novel_category"])
+                row_entry["causal_trap_pass"] = bool(trap_diag["pass_heuristic"])
+                row_entry["causal_trap_matched_expected"] = bool(trap_diag["matched_expected"])
+                row_entry["triggered_forbidden_traps"] = list(trap_diag["triggered_forbidden_traps"])
+                row_entry["negated_forbidden_mentions"] = list(trap_diag["negated_forbidden_mentions"])
+            rows.append(row_entry)
+            conv_rows.append(row_entry)
             judge_items.append(
                 JudgeItem(
                     case_id=c.case_id,
                     benchmark=bench_name,
                     category=c.category,
                     question=clean_q,
-                    expected_answer=c.expected_answer,
+                    expected_answer=format_novelbench_judge_expected(c),
                     prediction=pred,
                     should_abstain=c.should_abstain,
                 )
             )
 
+        # Explicitly release all per-conversation L2 KV/routing buffers + GC BEFORE starting next 22M book!
+        del _prepare_case_l1, case_plans, solved_by_idx
         if base_cache is not None:
             del base_cache
         if v4_bank is not None:
+            if hasattr(v4_bank, "release"):
+                v4_bank.release()
             del v4_bank
-        torch.cuda.empty_cache()
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        if resume_checkpoint_path is not None:
+            try:
+                _append_partial_conv_checkpoint(
+                    resume_checkpoint_path,
+                    benchmark=bench_name,
+                    conversation_id=conv_id,
+                    case_ids=expected_cids,
+                    rows=conv_rows,
+                    ablation_items=conv_ablation_items,
+                    snapshot_audit=(snapshot_audit if conv_i == 1 else None),
+                )
+                if eval_drive is not None and drive_eval_folder_id:
+                    eval_drive.token_store.maybe_reload_token()
+                    eval_drive.upload_file_resumable(
+                        resume_checkpoint_path,
+                        drive_eval_folder_id,
+                        mime_type="text/plain",
+                    )
+            except Exception as ck_exc:
+                _log(f"[{bench_name}] Partial checkpoint sync warn ({conv_id}): {ck_exc}")
+
         _log(
-            f"[{bench_name}] conv {conv_i}/{len(grouped)} "
+            f"[{bench_name}] conv {conv_i}/{len(grouped)} ({conv_id}) "
             f"({len(rows)}/{len(cases)} cases, hist={hist_tokens:,} -> kv={retained_kv:,} tok, "
             f"L1={state_bytes / (1024**2):.1f} MiB, L2={l2_kv_mib:.1f} MiB)"
         )
@@ -1525,7 +1711,8 @@ def evaluate_benchmark_strataq(
         else None
     )
 
-    return {
+    nb_breakdown = compute_novelbench_breakdown(rows)
+    result_payload: dict[str, Any] = {
         "benchmark": bench_name,
         "num_cases": len(rows),
         "num_conversations": len(grouped),
@@ -1544,6 +1731,12 @@ def evaluate_benchmark_strataq(
         "elapsed_s": round(time.monotonic() - t_bench0, 1),
         "cases": rows,
     }
+    if nb_breakdown is not None:
+        result_payload["stage1_acc"] = nb_breakdown["stage1_acc"]
+        result_payload["stage2_causal_acc"] = nb_breakdown["stage2_causal_acc"]
+        result_payload["deterministic_causal_trap_pass_rate"] = nb_breakdown["deterministic_causal_trap_pass_rate"]
+        result_payload["novelbench_breakdown"] = nb_breakdown
+    return result_payload
 
 
 evaluate_benchmark_memt_v3 = evaluate_benchmark_strataq
@@ -1939,6 +2132,11 @@ def main() -> int:
     parser.add_argument("--token-file", default="/content/.drive_access_tok")
     parser.add_argument("--drive-checkpoints-folder-id", default="")
     parser.add_argument("--drive-eval-folder-id", default="")
+    parser.add_argument(
+        "--drive-benchmarks-folder-id",
+        default="",
+        help="Optional Google Drive folder ID (e.g. StrataQ/benchmarks/) to auto-fetch missing *_eval.jsonl(.gz) files",
+    )
     parser.add_argument("--report-tag", default="")
     parser.add_argument("--resume-eval", action="store_true", help="Skip benchmarks already uploaded for --report-tag")
     parser.add_argument(
@@ -1979,6 +2177,8 @@ def main() -> int:
     )
     parser.add_argument(
         "--recent-full-horizon-tokens",
+        "--evolving-hot-window-tokens",
+        dest="recent_full_horizon_tokens",
         type=int,
         default=250000,
         help="L2 trailing recent full-fidelity horizon in tokens protected from Stage-A/B compaction",
@@ -2098,14 +2298,19 @@ def main() -> int:
 
         eval_drive = None
         existing_remote_evals: dict[str, Any] = {}
+        remote_bench_files: dict[str, Any] = {}
         report_tag = args.report_tag or f"strataq_{cfg.backbone_precision}"
-        if args.drive_eval_folder_id and Path(args.token_file).is_file():
+        if (args.drive_eval_folder_id or args.drive_benchmarks_folder_id) and Path(args.token_file).is_file():
             try:
                 tok_store = s2.DriveTokenStore(token_file=args.token_file, delete_after_read=False)
                 eval_drive = s2.DriveRestClient(tok_store)
-                if args.resume_eval:
+                if args.drive_eval_folder_id and args.resume_eval:
                     existing_remote_evals = {
                         rf.name: rf for rf in eval_drive.list_folder_recursive(args.drive_eval_folder_id)
+                    }
+                if args.drive_benchmarks_folder_id:
+                    remote_bench_files = {
+                        rf.name: rf for rf in eval_drive.list_folder_recursive(args.drive_benchmarks_folder_id)
                     }
             except Exception as exc:
                 _log(f"Eval Drive client init warn: {exc}")
@@ -2127,19 +2332,40 @@ def main() -> int:
                 except Exception as exc:
                     _log(f"Resume fetch warn for {per_bench_name}: {exc}")
 
-            fp: Any = bench_dir / f"{bname}_eval.jsonl"
-            if not fp.is_file():
-                fp_gz = bench_dir / f"{bname}_eval.jsonl.gz"
-                if fp_gz.is_file():
-                    fp = fp_gz
-                else:
-                    pq_matches = sorted(bench_dir.glob(f"{bname}*.parquet"))
-                    if pq_matches:
-                        fp = pq_matches
-            if isinstance(fp, Path) and not fp.is_file():
-                _log(f"Skipping {bname}: missing {fp}")
-                master["benchmarks"][bname] = {"error": f"missing {fp.name}"}
+            fp: Any = resolve_benchmark_path(bench_dir, bname)
+            if fp is None and eval_drive is not None and remote_bench_files:
+                cand_names = list(BENCHMARK_FILENAME_REGISTRY.get(bname, ()))
+                for fb_name in (f"{bname}_eval.jsonl.gz", f"{bname}_eval.jsonl"):
+                    if fb_name not in cand_names:
+                        cand_names.append(fb_name)
+                bench_dir.mkdir(parents=True, exist_ok=True)
+                for cname in cand_names:
+                    if cname in remote_bench_files:
+                        dst_p = bench_dir / cname
+                        _log(f"Auto-pulling missing benchmark {cname} from Drive {args.drive_benchmarks_folder_id}...")
+                        eval_drive.token_store.maybe_reload_token()
+                        eval_drive.download_file_ranged(remote_bench_files[cname], dst_p, num_streams=1)
+                        break
+                fp = resolve_benchmark_path(bench_dir, bname)
+            if fp is None or (isinstance(fp, Path) and not fp.is_file()):
+                _log(f"Skipping {bname}: missing benchmark file under {bench_dir}")
+                master["benchmarks"][bname] = {"error": f"missing {bname}_eval.jsonl(.gz)"}
                 continue
+            partial_name = f"partial_{report_tag}__{bname}.jsonl"
+            partial_p = (out_dir / partial_name) if args.resume_eval else None
+            if (
+                partial_p is not None
+                and not partial_p.is_file()
+                and eval_drive is not None
+                and partial_name in existing_remote_evals
+            ):
+                try:
+                    eval_drive.token_store.maybe_reload_token()
+                    eval_drive.download_file_ranged(existing_remote_evals[partial_name], partial_p, num_streams=1)
+                    _log(f"Fetched remote per-book partial checkpoint {partial_name} from Drive")
+                except Exception as p_exc:
+                    _log(f"Partial checkpoint fetch warn for {partial_name}: {p_exc}")
+
             res = evaluate_benchmark_strataq(
                 backbone,
                 cfg,
@@ -2163,6 +2389,9 @@ def main() -> int:
                 max_l2_kv_mib=float(args.max_l2_kv_mib),
                 recent_full_horizon_tokens=eff_recent_horizon,
                 eval_batch_size=max(1, int(args.eval_batch_size)),
+                resume_checkpoint_path=partial_p,
+                eval_drive=(eval_drive if args.resume_eval else None),
+                drive_eval_folder_id=(args.drive_eval_folder_id if args.resume_eval else ""),
             )
             cases_p = out_dir / f"cases_{report_tag}__{bname}.json"
             cases_p.write_text(json.dumps(res, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -2173,7 +2402,7 @@ def main() -> int:
             # Persist incremental master summary after EVERY benchmark!
             inc_master_p = out_dir / f"strataq_summary_{cfg.backbone_precision}.json"
             inc_master_p.write_text(json.dumps(master, indent=2, ensure_ascii=False), encoding="utf-8")
-            if eval_drive is not None:
+            if eval_drive is not None and args.drive_eval_folder_id:
                 try:
                     eval_drive.token_store.maybe_reload_token()
                     eval_drive.upload_file_resumable(per_bench_p, args.drive_eval_folder_id, mime_type="application/json")
@@ -2184,13 +2413,20 @@ def main() -> int:
                     _log(f"UPLOADED [{bname}] summary & cases immediately -> Drive {args.drive_eval_folder_id}")
                 except Exception as exc:
                     _log(f"Per-benchmark Drive upload warn [{bname}]: {exc}")
+            nb_log = ""
+            if summary_only.get("novelbench_breakdown") is not None:
+                nb_log = (
+                    f", stage1={summary_only.get('stage1_acc')}%"
+                    f", stage2_causal={summary_only.get('stage2_causal_acc')}%"
+                    f", trap_pass={summary_only.get('deterministic_causal_trap_pass_rate')}%"
+                )
             _log(
                 f"DONE [StrataQ {bname}] ({cfg.backbone_precision}): "
                 f"judge={summary_only.get('judge_accuracy_pct')}% "
                 f"(non_adv={summary_only.get('judge_non_adversarial_pct')}%, "
                 f"halluc={summary_only.get('judge_hallucination_pct')}%, "
                 f"mem_off={summary_only.get('judge_ablation_memory_off_pct')}%, "
-                f"max_state={summary_only.get('max_state_mib')} MiB)"
+                f"max_state={summary_only.get('max_state_mib')} MiB{nb_log})"
             )
         if judge is not None:
             master["judge_usage"] = judge.usage_stats()

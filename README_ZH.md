@@ -7,7 +7,7 @@
 [![Public Adapter](https://img.shields.io/badge/Public%20Adapter-38.8%20MiB-16a34a.svg)](weights/best_strataq_adapter.safetensors)
 [![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-ccrok%2FStrataQ--Qwen4--35B--A3B-f59e0b.svg)](https://huggingface.co/ccrok/StrataQ-Qwen4-35B-A3B)
 
-**StrataQ**（*Stratified QSA Evolving Tensor Memory*，Python 包名 `strataq`）为权重完全冻结的 **`Qwen/Qwen4-35B-A3B`** 与 **`Qwen/Qwen4-35B-A3B-FP8`** 提供千万 Token 级纯张量长期记忆能力。仅需 **`38.77 MiB`（`20.3M` 参数）的公开 QSA 校准适配器**与 **`<= 320 MiB` 的 GPU L1 活跃显存状态**，即可在 **LoCoMo 上取得 `94.0%`**、在 **`BEAM-10M`（`11.43M` 原始 Token）上取得 `70.0%` SOTA**——无需外部 RAG 数据库、记忆页零原文存储，且关闭记忆读取时与裸基座保持比特级一致、通用能力零回退。
+**StrataQ**（*Stratified QSA Evolving Tensor Memory*，Python 包名 `strataq`）为权重完全冻结的 **`Qwen/Qwen4-35B-A3B`** 与 **`Qwen/Qwen4-35B-A3B-FP8`** 提供千万 Token 级纯张量长期记忆能力。仅需 **`38.77 MiB`（`20.3M` 参数）的公开 QSA 校准适配器**与 **`<= 320 MiB` 的 GPU L1 活跃显存状态**，即可在 **LoCoMo 上取得 `94.0%`**、在 **`BEAM-10M`（`11.43M` 原始 Token）上取得 `70.0%` SOTA**、在 **`StrataQ-NovelBench-20M` 上取得 `93.25%`**（单文档高达 **`22.89M` Token**，Stage-2 因果推理 `92.41%` / 不可逆物理约束 `97.30%`）——无需外部 RAG 数据库、记忆页零原文存储，且在 Artificial Analysis 全部 **`11/11` 项通用能力评测集上实现 `100%` 比特级零回退（`0.0%` 差异）**。
 
 > **⚠️ 免责声明与勘误邀请 / AI-Built Project Disclaimer**
 > - **中文说明**：本项目从架构演化、代码实现、数据处理到训练与评测流程，几乎全部由 **AI（Gemini 4 / Antigravity）** 自主完成。我们**不保证仓库中的每一项实验数据或每一处代码逻辑均完全无误**，其中可能仍存在疏漏或边界问题，**非常欢迎大家通过 GitHub Issue 或 PR 审阅并指正！**
@@ -52,19 +52,41 @@ TurboDecodeEngine + StrataQSmartMemoryRouter  ──►  关闭记忆时输出�
 
 在 **`NVIDIA RTX PRO 6000 Blackwell (96GB)`** 上基于 **`Qwen/Qwen4-35B-A3B`**（`FP8` 与 `BF16`）实测，统一采用 **`DeepSeekJudge`** 裁判、活跃 GPU L1 `<= 320 MiB`，且所有测试均通过零泄露消融验证（`memory_read=False` 时得分 **`0.0%`**）。
 
-| 评测基准 | 上下文规模 | StrataQ (`FP8`) | StrataQ (`BF16`) | 公开外部基线对比 |
-|---|---:|---:|---:|---|
-| **LoCoMo** | ~25K tok | **`94.0%`** | **`94.0%`** | Hindsight `92.0%` · Honcho `89.9%` · MemOS `88.83%` · OpenViking `82.86%` |
-| **PersonaMem-v2** | ~34K tok | **`72.0%`** | **`68.0%`** | MemOS `40.58%` |
-| **HaluMem** | ~195K tok | **`94.0%`** | **`90.0%`** | MemOS `80.91%` |
-| **LongMemEval-S** | ~115K tok | `84.0%` | **`90.0%`** *(幻觉率 2%)* | Hindsight-20B `83.6%` · Hindsight-120B `89.0%` · MemOS `89.2%` |
-| **BEAM (100K / 500K)** | 100K–500K tok | `60.0%` | **`66.0%`** *(100K: `75.0%`)* | MemOS `56.75%` · Hindsight-500K `71.1%` · Hindsight-100K `75.0%` |
-| **BEAM-1M** | 1.02M tok | `46.0%` | **`60.0%`** | MemOS `56.75%` · Hindsight-1M `73.9%` |
-| **`BEAM-10M`** | **11.43M tok** | **`70.0%`** *(`247.56 ms` TTFT)* | **`70.0%`** *(`349.03 ms` TTFT)* | **第一名 Hindsight `64.1%` (`+5.9%`)** · **MemOS `56.75%` (`+13.25%`)** |
+| 评测基准 | 上下文规模 | StrataQ 原始态 (`FP8`) | StrataQ 演化态 (`FP8`) | StrataQ 原始态 (`BF16`) | 公开外部基线对比 |
+|---|---:|---:|---:|---:|---|
+| **LoCoMo** | ~25K tok | **`94.0%`** | `87.5%` | **`94.0%`** | Hindsight `92.0%` · Honcho `89.9%` · MemOS `88.83%` · OpenViking `82.86%` |
+| **PersonaMem-v2** | ~34K tok | **`72.0%`** | `70.0%` | **`68.0%`** | MemOS `40.58%` |
+| **HaluMem** | ~195K tok | **`94.0%`** | `87.5%` | **`90.0%`** | MemOS `80.91%` |
+| **LongMemEval-S** | ~115K tok | `84.0%` | **`87.5%`** | **`90.0%`** *(幻觉率 2%)* | Hindsight-20B `83.6%` · Hindsight-120B `89.0%` · MemOS `89.2%` |
+| **BEAM (100K / 500K)** | 100K–500K tok | `60.0%` | `60.0%` | **`66.0%`** *(100K: `75.0%`)* | MemOS `56.75%` · Hindsight-500K `71.1%` · Hindsight-100K `75.0%` |
+| **BEAM-1M** | 1.02M tok | `46.0%` | — | **`60.0%`** | MemOS `56.75%` · Hindsight-1M `73.9%` |
+| **`BEAM-10M`** | **11.43M tok** | **`70.0%`** *(`247.56 ms` TTFT)* | **`70.0%`** *(`pro` `524K`)* | **`70.0%`** *(`349.03 ms` TTFT)* | **第一名 Hindsight `64.1%` (`+5.9%`)** · **MemOS `56.75%` (`+13.25%`)** |
 
-> 在 **`BEAM-10M`（`11.43M` 原始 Token，20 条分层样本）** 上，`FP8` 与 `BF16` 均在仅 **`313.59 MiB`（`<= 320 MiB`）** 活跃 GPU L1 显存下取得 **`70.0%`**，`memory_read=False` 消融得分为 **`0.0%`**。
+> 在 **`BEAM-10M`（`11.43M` 原始 Token，20 条分层样本）** 上，`FP8`（`verbatim` 与 `evolving` `pro` `524K` 挡位）及 `BF16` 均在仅 **`313.59 MiB`（`<= 320 MiB`）** 活跃 GPU L1 显存下取得 **`70.0%`**，`memory_read=False` 消融得分为 **`0.0%`**。
 
-### 2. GPU L1 预算 × 上下文窗口实机扫描（Sweep A — `BEAM-10M`）
+### 2. `StrataQ-NovelBench-20M` — 2000 万 Token 级超长因果记忆评测（单文档实测高达 `22.89M` Token）
+
+实测环境：**`NVIDIA RTX PRO 6000 Blackwell (96 GB VRAM)`**，**`Qwen/Qwen4-35B-A3B-FP8`**，`lifecycle="evolving"`（`recent_full_horizon=524K`，活跃 GPU L1 `<= 320 MiB`，`batch=5`），覆盖双语公开超长叙事集与零先验留出集两大基准：
+
+| 评测套件 | 语料总规模（最大单书） | 题量 (S1 / S2) | 综合裁判分 | Stage-1 召回 | Stage-2 因果推理 | 不可逆物理约束 | 幻觉率 | 平均 TTFT | 峰值 GPU L1 | 关闭记忆消融 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`StrataQ-NovelBench-20M`** *（中英双语 14 部公开书，含中英双 22M 史诗）* | **`45.57M` tok**（**`22.89M` tok**） | **`415`**（`257` / `158`） | **`93.25%`** | **`93.77%`** | **`92.41%`** | **`97.30%`** | **`4.34%`** | **`236.4 ms`** | **`313.59 MiB`** | `60.0%` *（古典先验）* |
+| **5 部中文网文零先验留出评测集** | **`14.26M` tok**（`4.14M` tok） | **`384`**（`258` / `126`） | **`89.58%`** | **`93.80%`** | **`80.95%`** | **`90.32%`** | `7.03%` | `262.9 ms` | **`313.59 MiB`** | **`0.0%`** *（绝对零先验）* |
+
+**Stage-2 六大高难因果题型细分成绩（`FP8`, `evolving`）**：
+
+| Stage-2 高难因果题型 | `StrataQ-NovelBench-20M`（`158` 题） | 5 部中文网文零先验留出集（`126` 题） |
+|---|---:|---:|
+| `irreversible_physical_constraint` *（旗舰：不可逆物理约束）* | **`97.30%`**（`37`） | **`90.32%`**（`31`） |
+| `adversarial_abstention_trap` *（对抗拒答陷阱）* | **`100.00%`**（`23`） | **`93.33%`**（`15`） |
+| `epistemic_asymmetry_and_secrets` *（信息差与隐秘）* | **`96.67%`**（`30`） | **`83.87%`**（`31`） |
+| `identity_and_alias_evolution` *（身份伪装与头衔演化）* | **`95.45%`**（`22`） | `50.00%`（`16`） |
+| `temporal_spatial_invariant` *（跨卷时空不变量）* | **`90.48%`**（`21`） | **`86.67%`**（`15`） |
+| `cross_million_causal_chain` *（跨百万 Token 因果链）* | **`72.00%`**（`25`） | **`72.22%`**（`18`） |
+
+> **单文档 `22.89M` Token 实机证明与零泄露闭环**：在连续 **`22,888,432` Token** 的单一超长文档上（`12,728` 个纯张量 L2 页），活跃 GPU L1 始终锁定 **`313.59 MiB <= 320 MiB`**（平均 TTFT `236.4 ms`），且 Stage-A + Stage-B 演化整合共释放 **`6.26 GiB`** 主机内存（Stage A 释放 `5,148.3 MiB`、Stage B 释放 `1,107.9 MiB`，含 `559` 个稀疏锚点页与 `8` 个纯张量 `Changelog` 页）。配套的 5 部中文网文零先验留出集关闭记忆消融严格为 **`0.0%`**，充分排除基座预训练先验干扰。
+
+### 3. GPU L1 预算 × 上下文窗口实机扫描（Sweep A — `BEAM-10M`）
 
 实测环境：**`NVIDIA RTX PRO 6000 Blackwell (96 GB VRAM)`**，**`Qwen/Qwen4-35B-A3B-FP8`**，**`BEAM-10M`（`11.43M` 原始 Token）**，批量探测（`batch=5`）：
 
@@ -78,7 +100,7 @@ TurboDecodeEngine + StrataQSmartMemoryRouter  ──►  关闭记忆时输出�
 
 > **核心结论**：将 GPU L1 扩展至 **`54,784` Tokens（`313.59 MiB <= 320 MiB`）** 以上只会带来最高 `4×` 的延迟惩罚与 `+56.5 GiB` 显存开销，且精度下降或零提升。
 
-### 3. 主机内存 L2 演化视界实机扫描（Sweep B — `BEAM-10M`，`lifecycle="evolving"`）
+### 4. 主机内存 L2 演化视界实机扫描（Sweep B — `BEAM-10M`，`lifecycle="evolving"`）
 
 实测环境：**`NVIDIA RTX PRO 6000 Blackwell (96 GB VRAM)`**，**`Qwen/Qwen4-35B-A3B-FP8`**，**`BEAM-10M`（`11.43M` 原始 Token）**；4 个主机内存挡位下 GPU L1 均严格固定为 **`313.59 MiB`**（峰值显存 `48.4 GiB`，TTFT `~242 ms`）：
 
@@ -89,24 +111,25 @@ TurboDecodeEngine + StrataQSmartMemoryRouter  ──►  关闭记忆时输出�
 | **`524K`（`pro` — 甜点最优档）** | **`11.30 GiB`** | **`860`** | **`25`（`-127.8 MiB`）** | **`8`** | **`70.0%`** | **追平历史最高 `70.0%` SOTA，在 `batch=5` 下依然领先 `#1` Hindsight（`64.1%`）`+5.9%`** |
 | `1M`（`ultra`） | `13.15 GiB` | `1,708` | `27`（`-147.5 MiB`） | `8` | `60.0%` | 更大近期窗口（`1M`）额外占用主机内存但未进一步提分 |
 
-### 4. 通用能力无损保持与推理吞吐（`Blackwell 96GB`, FP8）
+### 5. 通用能力全集无损保持（Artificial Analysis `11/11` 全套）与推理吞吐（`Blackwell 96GB`, FP8）
 
-- **关闭记忆比特级一致**：`memory_read=False` 时 `first_16_token_ids` 与裸 `Qwen/Qwen4-35B-A3B-FP8` **100% 相同**。
-- **配对 A/B 能力零回退（`qwen4-bare` vs. `StrataQ Active`）**：
+- **关闭记忆比特级一致**：`memory_read=False` 时 `first_16_token_ids` 与裸 `Qwen/Qwen4-35B-A3B-FP8` **100% 相同**（`23.39` vs. `23.41 tok/s`，`99.91%`）。
+- **Artificial Analysis 全部 `11/11` 项配对 A/B 零回退（共 `220/220` 题，每套 `20` 题，`StrataQSmartMemoryRouter` 旁路率 `100%` 且全部通过比特级一致性校验，全套差异 `0.0%`）**：
 
-| 评测集 | `qwen4-bare` | `StrataQ Active` | 变化 | 评测集 | `qwen4-bare` | `StrataQ Active` | 变化 |
-|---|---:|---:|---:|---|---:|---:|---:|
-| **GPQA / ARC** | `90.00%` | `90.00%` | `0.00%` | **Terminal-Bench** | `83.33%` | `83.33%` | `0.00%` |
-| **MMLU-Pro** | `90.00%` | `100.00%` | `+10.00%` | **HLE / TheoremQA** | `16.67%` | `33.33%` | `+16.66%` |
-| **AIME 2025** | `40.00%` | `50.00%` | `+10.00%` | **AA-Omniscience** | `16.67%` | `16.67%` | `0.00%` |
-| **LiveCodeBench** | `20.00%` | `40.00%` | `+20.00%` | **CritPt** | `0.00%` | `0.00%` | `0.00%` |
-| **IFEval** | `40.00%` | `60.00%` | `+20.00%` | **SciCode** | `0.00%` | `0.00%` | `0.00%` |
+| 评测集（`n=20`） | `qwen4-bare` | `StrataQ Active` | 变化 | 路由旁路 | 评测集（`n=20`） | `qwen4-bare` | `StrataQ Active` | 变化 | 路由旁路 |
+|---|---:|---:|---:|---:|---|---:|---:|---:|---:|
+| **GPQA / ARC** *（ARC-C）* | `95.0%` | `95.0%` | **`0.0%`** | `100%` | **AA-Omniscience** *（非幻觉 `80%`）* | `15.0%` | `15.0%` | **`0.0%`** | `100%` |
+| **MMLU-Pro** | `80.0%` | `80.0%` | **`0.0%`** | `100%` | **HLE** *（TheoremQA）* | `15.0%` | `15.0%` | **`0.0%`** | `100%` |
+| **AIME 2025** | `25.0%` | `25.0%` | **`0.0%`** | `100%` | **CritPt** | `0.0%` | `0.0%` | **`0.0%`** | `100%` |
+| **LiveCodeBench** | `45.0%` | `45.0%` | **`0.0%`** | `100%` | **SciCode** | `0.0%` | `0.0%` | **`0.0%`** | `100%` |
+| **IFEval** | `70.0%` | `70.0%` | **`0.0%`** | `100%` | **AA-LCR** *（LongBench-v2）* | `65.0%` | `65.0%` | **`0.0%`** | `100%` |
+| **IFBench** | `85.0%` | `85.0%` | **`0.0%`** | `100%` | — | — | — | — | — |
 
-- **FP8 `TurboDecodeEngine` 吞吐**：
-  - 单路解码：裸模型 **`23.45 tok/s`** vs. 挂接 59K 活跃记忆 **`22.12 tok/s`（保持 `94.3%` 速度，TTFT `74.3 ms`）**。
-  - 批处理总吞吐：`batch=32` 达 **`712.8 tok/s`**，`batch=64` 达 **`1,126.3 tok/s`**。
+- **FP8 `TurboDecodeEngine` 实测吞吐（`Blackwell 96GB`）**：
+  - 单路解码：裸模型 **`23.41 tok/s`**（TTFT `68.72 ms`） · 关闭记忆适配器 **`23.39 tok/s`（`99.91%`，比特级一致）** · 活跃 25K 记忆 **`22.49 tok/s`（`96.07%`）** · 活跃 55K 记忆 **`22.48 tok/s`（`96.03%`，TTFT `73.84 ms`）**。
+  - 并发批处理总吞吐：`batch=8` 达 **`179.7 tok/s`**，`batch=16` 达 **`360.0 tok/s`**，`batch=32` 达 **`707.3 tok/s`**，**`batch=64` 达 `1,129.8 tok/s`**（显存仅 `43.92 GiB`）。
 
-### 5. 双轴解耦硬件自适应挡位（`strataq auto-profile`）
+### 6. 双轴解耦硬件自适应挡位（`strataq auto-profile`）
 
 主机内存（决定 L2 页库规模）与 GPU 显存/上下文窗口（决定 L1 活跃预算）**严格解耦**：
 
