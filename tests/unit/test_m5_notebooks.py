@@ -121,9 +121,9 @@ def test_repo_checked_in_notebooks_match_builder_and_validate(tmp_path: Path) ->
         assert checked_in.is_file(), f"Missing checked-in notebook: {checked_in}"
         rep = validate_notebook(checked_in, raise_on_error=True)
         assert rep.valid is True
-        assert checked_in.read_bytes() == rebuilt[name].read_bytes(), (
-            f"Checked-in notebook {name} drifted from deterministic notebook_builder output!"
-        )
+        assert checked_in.read_bytes().replace(b"\r\n", b"\n") == rebuilt[name].read_bytes().replace(
+            b"\r\n", b"\n"
+        ), f"Checked-in notebook {name} drifted from deterministic notebook_builder output!"
 
 
 def test_all_notebook_code_cells_and_embedded_workloads_parse_pure_python() -> None:
@@ -486,12 +486,12 @@ def test_colab_autonomous_gpu_skill_frontmatter_and_rules() -> None:
         "delete_runtime",
         "runtime.unassign",
         "flush_and_unmount",
-        DEFAULT_DRIVE_PROJECT_FOLDER_ID,
-        DEFAULT_COLAB_NOTEBOOKS_FOLDER_ID,
-        "zero-bloat",
+        "YOUR_STRATAQ_DRIVE_FOLDER_ID",
+        "YOUR_COLAB_NOTEBOOKS_FOLDER_ID",
+        "lightweight",
         "transformers>=5.27.1",
         "sdpa",
-        "memt_block.safetensors",
+        "best_strataq_adapter.safetensors",
         *DRIVE_PROJECT_SUBDIRS,
     ):
         assert token in text, f"SKILL.md missing required directive token: {token!r}"
@@ -516,9 +516,9 @@ def test_colab_auto_setup_doc_completeness_and_urls() -> None:
         "runtime.unassign",
         "flush_and_unmount",
         "os.sync()",
-        DEFAULT_DRIVE_PROJECT_FOLDER_ID,
-        DEFAULT_COLAB_NOTEBOOKS_FOLDER_ID,
-        "Zero-Bloat",
+        "YOUR_STRATAQ_DRIVE_FOLDER_ID",
+        "YOUR_COLAB_NOTEBOOKS_FOLDER_ID",
+        "lightweight",
         "agy",
         "arXiv:2610.26825v3",
     ):

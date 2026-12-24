@@ -1052,17 +1052,27 @@ class TestSharedSessionsHydrationAndEvalBreakdown(unittest.TestCase):
     """Test zero-duplication shared-session loading, stratified slicing, registry resolution, and NovelBench metrics."""
 
     def test_benchmark_filename_registry_and_resolve_path(self) -> None:
+        from strataq.eval.external_benchmarks import NOVEL_BENCHMARK_NAMES
+
         self.assertIn("novelbench_user_5books_eval.jsonl.gz", BENCHMARK_FILENAME_REGISTRY["novelbench_user_5books"])
         self.assertIn("novelbench_20m_zh_en_eval.jsonl.gz", BENCHMARK_FILENAME_REGISTRY["novelbench_20m_zh_en"])
+        self.assertIn("novelbench_user_5books_v2_eval.jsonl.gz", BENCHMARK_FILENAME_REGISTRY["novelbench_user_5books_v2"])
+        self.assertIn("novelbench_20m_zh_en_v2_eval.jsonl.gz", BENCHMARK_FILENAME_REGISTRY["novelbench_20m_zh_en_v2"])
+        self.assertIn("novelbench_user_5books_v2", NOVEL_BENCHMARK_NAMES)
+        self.assertIn("novelbench_20m_zh_en_v2", NOVEL_BENCHMARK_NAMES)
 
         with tempfile.TemporaryDirectory() as tmp:
             bdir = Path(tmp)
             p5 = bdir / "novelbench_user_5books_eval.jsonl.gz"
             p20 = bdir / "novelbench_20m_zh_en_eval.jsonl.gz"
-            p5.write_bytes(b"")
-            p20.write_bytes(b"")
+            p5_v2 = bdir / "novelbench_user_5books_v2_eval.jsonl.gz"
+            p20_v2 = bdir / "novelbench_20m_zh_en_v2_eval.jsonl.gz"
+            for p in (p5, p20, p5_v2, p20_v2):
+                p.write_bytes(b"")
             self.assertEqual(resolve_benchmark_path(bdir, "novelbench_user_5books"), p5)
             self.assertEqual(resolve_benchmark_path(bdir, "novelbench_20m_zh_en"), p20)
+            self.assertEqual(resolve_benchmark_path(bdir, "novelbench_user_5books_v2"), p5_v2)
+            self.assertEqual(resolve_benchmark_path(bdir, "novelbench_20m_zh_en_v2"), p20_v2)
             self.assertEqual(resolve_benchmark_path(bdir, "strataq_novelbench_20m"), p20)
             self.assertIsNone(resolve_benchmark_path(bdir, "nonexistent_suite"))
 
@@ -1305,6 +1315,214 @@ class TestSharedSessionsHydrationAndEvalBreakdown(unittest.TestCase):
             self.assertEqual(len(loaded["zh_epic_20m_0001"]["rows"]), 2)
             self.assertEqual(len(loaded["zh_epic_20m_0001"]["ablation_items"]), 1)
             self.assertEqual(loaded["zh_epic_20m_0001"]["snapshot_audit"]["l2_kv_bank_mib"], 70480.0)
+
+    def test_novelbench_v2_registry_short_book_thinking_and_large_per_book_checkpoint(self) -> None:
+        """Verify *_v2 suites match NovelBench detection, short-book Stage-2 thinking, and 320-case/book checkpoints."""
+        import gzip
+
+        scripts_dir = REPO_ROOT / "scripts"
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        import train_and_eval_strataq as t_eval
+
+        # 1. is_novelbench_external_case recognizes both *_v2 benchmarks even without stage metadata
+        for b_v2 in ("novelbench_user_5books_v2", "novelbench_20m_zh_en_v2"):
+            c_min = ExternalMemoryCase(
+                benchmark=b_v2,
+                case_id=f"{b_v2}_c0",
+                conversation_id="book_0",
+                category="general",
+                sessions=(),
+                query="Who arrived first?",
+                expected_answer="Lin",
+            )
+            self.assertTrue(is_novelbench_external_case(c_min))
+
+        # 2. All 6 Stage-2 causal categories enable Two-Phase <think> even on short-tier books (<=32K tok!)
+        for s2_cat in STAGE2_NEON_CAUSAL_CATEGORIES:
+            c_short = ExternalMemoryCase(
+                benchmark="novelbench_20m_zh_en_v2",
+                case_id=f"short_{s2_cat}",
+                conversation_id="short_book_01",
+                category=s2_cat,
+                sessions=(),
+                query="Causal check?",
+                expected_answer="Answer",
+                should_abstain=(s2_cat == "adversarial_abstention_trap"),
+                metadata={"stage": 2},
+            )
+            self.assertTrue(
+                t_eval._should_use_thinking_strataq(c_short, "auto", history_tokens=16_000),
+                msg=f"Expected thinking=True for short-book Stage-2 category {s2_cat}",
+            )
+
+        # 3. Large 320-case single-book v2 zero-duplication hydration + per-book partial JSONL round-trip
+        n_per_book = 320
+        bid = "user_zh_zhiren_v2"
+        primary_sess = tuple(
+            SessionBlock(session_id=f"{bid}_ch{ci:04d}", timestamp=f"Ch{ci}", text=f"Chapter {ci}")
+            for ci in range(1, 9)
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            gz_p = Path(tmp) / "novelbench_user_5books_v2_eval.jsonl.gz"
+            with gzip.open(gz_p, "wt", encoding="utf-8") as fh:
+                for qi in range(n_per_book):
+                    cat = "identity_and_alias_evolution" if qi % 4 == 0 else "factual_recall"
+                    c_row = ExternalMemoryCase(
+                        benchmark="novelbench_user_5books_v2",
+                        case_id=f"{bid}_q{qi:03d}",
+                        conversation_id=bid,
+                        category=cat,
+                        sessions=(primary_sess if qi == 0 else ()),
+                        query=f"Question {qi}?",
+                        expected_answer=f"Answer {qi}",
+                        metadata={"stage": 2 if qi % 4 == 0 else 1, "sessions_shared_with_conversation_id": bid},
+                    )
+                    fh.write(json.dumps(c_row.to_dict(), ensure_ascii=False) + "\n")
+
+            loaded_v2 = load_external_cases_jsonl(gz_p)
+            self.assertEqual(len(loaded_v2), n_per_book)
+            for c in loaded_v2:
+                self.assertIs(c.sessions, loaded_v2[0].sessions)
+
+            ckpt_p = Path(tmp) / "partial_tag__novelbench_user_5books_v2.jsonl"
+            cids = [c.case_id for c in loaded_v2]
+            rows_320 = [{"case_id": cid, "prediction": "ok", "det_contains": True, "det_f1": 1.0} for cid in cids]
+            t_eval._append_partial_conv_checkpoint(
+                ckpt_p,
+                benchmark="novelbench_user_5books_v2",
+                conversation_id=bid,
+                case_ids=cids,
+                rows=rows_320,
+                ablation_items=[],
+                snapshot_audit={"memory_lifecycle": "evolving", "l2_pages": 640},
+            )
+            reloaded = t_eval._load_partial_conv_checkpoints(ckpt_p)
+            self.assertIn(bid, reloaded)
+            self.assertEqual(len(reloaded[bid]["rows"]), n_per_book)
+            self.assertEqual(reloaded[bid]["case_ids"], cids)
+
+        # 4. Batch grouping sorts stably by (is_novel_s2, case_ans_budget) inside (use_th, eff_reason)
+        #    while preserving exact orig_idx mapping for report reconstruction
+        plans = [
+            {"orig_idx": 0, "use_th": True, "eff_reason": "high", "is_novel_s2": True, "case_ans_budget": 640},
+            {"orig_idx": 1, "use_th": True, "eff_reason": "low", "is_novel_s2": False, "case_ans_budget": 224},
+            {"orig_idx": 2, "use_th": True, "eff_reason": "high", "is_novel_s2": False, "case_ans_budget": 640},
+            {"orig_idx": 3, "use_th": True, "eff_reason": "high", "is_novel_s2": False, "case_ans_budget": 288},
+            {"orig_idx": 4, "use_th": True, "eff_reason": "high", "is_novel_s2": True, "case_ans_budget": 640},
+            {"orig_idx": 5, "use_th": True, "eff_reason": "high", "is_novel_s2": False, "case_ans_budget": 288},
+        ]
+        grouped_plans = t_eval._group_case_plans_for_batch_eval(plans)
+        self.assertEqual(list(grouped_plans.keys()), [(True, "high"), (True, "low")])
+        # Inside (True, "high"): Stage-1 288 [3, 5] -> Stage-1 640 [2] -> Stage-2 640 [0, 4] (stable!)
+        self.assertEqual([p["orig_idx"] for p in grouped_plans[(True, "high")]], [3, 5, 2, 0, 4])
+        self.assertEqual([p["orig_idx"] for p in grouped_plans[(True, "low")]], [1])
+        # Restoring by orig_idx reproduces exact original 0..5 order
+        reconstructed = {p["orig_idx"]: p for grp in grouped_plans.values() for p in grp}
+        self.assertEqual([reconstructed[i]["orig_idx"] for i in range(len(plans))], [0, 1, 2, 3, 4, 5])
+
+    def test_lpt_conversation_sharding_40_books_balanced_disjoint_and_order_preserving(self) -> None:
+        """Verify deterministic LPT sharding isolates both 22M epics across 3 balanced, disjoint, order-preserving shards."""
+        from collections import OrderedDict
+
+        scripts_dir = REPO_ROOT / "scripts"
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        import train_and_eval_strataq as t_eval
+
+        # Build 40 synthetic books matching novelbench_20m_zh_en_v2 (2 x 22M epics + 38 smaller books = 3,328 cases)
+        book_specs: list[tuple[str, int, int]] = []
+        # Interleave the two 22M epics at arbitrary positions to prove original-order preservation inside shards
+        for idx in range(19):
+            book_specs.append((f"zh_book_{idx:02d}", 52, 108_000))
+        book_specs.append(("en_epic_20m", 786, 22_000_000))
+        for idx in range(19):
+            book_specs.append((f"en_book_{idx:02d}", 52, 109_000))
+        book_specs.append(("zh_epic_20m", 566, 22_000_000))
+        self.assertEqual(len(book_specs), 40)
+        self.assertEqual(sum(n_c for _, n_c, _ in book_specs), 3328)
+
+        grouped: OrderedDict[str, list[ExternalMemoryCase]] = OrderedDict()
+        for bid, n_cases, est_toks in book_specs:
+            sess = (SessionBlock(session_id=f"{bid}_ch0", timestamp="ch0001", text=f"Opening of {bid}"),)
+            grouped[bid] = [
+                ExternalMemoryCase(
+                    benchmark="novelbench_20m_zh_en_v2",
+                    case_id=f"{bid}_q{qi:04d}",
+                    conversation_id=bid,
+                    category="irreversible_physical_constraint" if qi % 3 == 0 else "factual_recall",
+                    sessions=(sess if qi == 0 else ()),
+                    query=f"Question {qi} on {bid}?",
+                    expected_answer=f"Answer {qi}",
+                    metadata={"estimated_tokens": est_toks, "stage": 2 if qi % 3 == 0 else 1},
+                )
+                for qi in range(n_cases)
+            ]
+
+        # 1. shard_count == 1 is 100% bit-identical to original grouped order
+        unsharded = t_eval._shard_conversation_groups_lpt(grouped, shard_index=0, shard_count=1)
+        self.assertEqual(list(unsharded.keys()), list(grouped.keys()))
+
+        # 2. 3-way LPT sharding isolates en_epic_20m and zh_epic_20m onto separate shards
+        orig_index = {bid: i for i, bid in enumerate(grouped.keys())}
+        shards = [
+            t_eval._shard_conversation_groups_lpt(grouped, shard_index=si, shard_count=3)
+            for si in range(3)
+        ]
+        shard_of_en = next(si for si, sh in enumerate(shards) if "en_epic_20m" in sh)
+        shard_of_zh = next(si for si, sh in enumerate(shards) if "zh_epic_20m" in sh)
+        self.assertNotEqual(shard_of_en, shard_of_zh)
+
+        # 3. 100% disjoint book & case coverage summing to exact 40 books / 3,328 cases, preserving original order
+        all_shard_books: list[str] = []
+        all_shard_case_ids: list[str] = []
+        shard_costs: list[float] = []
+        for sh in shards:
+            keys = list(sh.keys())
+            self.assertEqual(keys, sorted(keys, key=lambda bid: orig_index[bid]))
+            all_shard_books.extend(keys)
+            s_cost = 0.0
+            for bid, clist in sh.items():
+                all_shard_case_ids.extend(c.case_id for c in clist)
+                s_cost += len(clist) * 14.0 + t_eval._estimate_conversation_tokens(clist) / 110.0
+            shard_costs.append(s_cost)
+        self.assertEqual(len(all_shard_books), 40)
+        self.assertEqual(set(all_shard_books), set(grouped.keys()))
+        self.assertEqual(len(all_shard_case_ids), 3328)
+        self.assertEqual(len(set(all_shard_case_ids)), 3328)
+        # All 3 shards are non-empty and reasonably balanced (max/min ratio < 4x despite 200x book-size skew)
+        self.assertTrue(all(len(sh) >= 1 for sh in shards))
+        self.assertLess(max(shard_costs) / max(1.0, min(shard_costs)), 4.0)
+
+        # 4. Raw-text token estimator distinguishes ZH vs EN cleanly when metadata lacks estimated_tokens
+        zh_case = ExternalMemoryCase(
+            benchmark="novelbench_20m_zh_en_v2",
+            case_id="zh_raw_0",
+            conversation_id="zh_raw",
+            category="factual_recall",
+            sessions=(SessionBlock(session_id="s0", timestamp="ch1", text="长夜星河剑影" * 100),),
+            query="q?",
+            expected_answer="a",
+        )
+        en_case = ExternalMemoryCase(
+            benchmark="novelbench_20m_zh_en_v2",
+            case_id="en_raw_0",
+            conversation_id="en_raw",
+            category="factual_recall",
+            sessions=(SessionBlock(session_id="s0", timestamp="ch1", text="stormy harbor " * 100),),
+            query="q?",
+            expected_answer="a",
+        )
+        self.assertGreater(t_eval._estimate_conversation_tokens([zh_case]), 400)
+        self.assertGreater(t_eval._estimate_conversation_tokens([en_case]), 250)
+
+        # 5. Invalid shard indices/counts fail fast with ValueError
+        with self.assertRaises(ValueError):
+            t_eval._shard_conversation_groups_lpt(grouped, shard_index=3, shard_count=3)
+        with self.assertRaises(ValueError):
+            t_eval._shard_conversation_groups_lpt(grouped, shard_index=-1, shard_count=3)
+        with self.assertRaises(ValueError):
+            t_eval._shard_conversation_groups_lpt(grouped, shard_index=0, shard_count=0)
 
 
 if __name__ == "__main__":

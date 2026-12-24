@@ -7,7 +7,7 @@
 [![Public Adapter](https://img.shields.io/badge/Public%20Adapter-38.8%20MiB-16a34a.svg)](weights/best_strataq_adapter.safetensors)
 [![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-ccrok%2FStrataQ--Qwen4--35B--A3B-f59e0b.svg)](https://huggingface.co/ccrok/StrataQ-Qwen4-35B-A3B)
 
-**StrataQ**（*Stratified QSA Evolving Tensor Memory*，Python 包名 `strataq`）为权重完全冻结的 **`Qwen/Qwen4-35B-A3B`** 与 **`Qwen/Qwen4-35B-A3B-FP8`** 提供千万 Token 级纯张量长期记忆能力。仅需 **`38.77 MiB`（`20.3M` 参数）的公开 QSA 校准适配器**与 **`<= 320 MiB` 的 GPU L1 活跃显存状态**，即可在 **LoCoMo 上取得 `94.0%`**、在 **`BEAM-10M`（`11.43M` 原始 Token）上取得 `70.0%` SOTA**、在 **`StrataQ-NovelBench-20M` 上取得 `93.25%`**（单文档高达 **`22.89M` Token**，Stage-2 因果推理 `92.41%` / 不可逆物理约束 `97.30%`）——无需外部 RAG 数据库、记忆页零原文存储，且在 Artificial Analysis 全部 **`11/11` 项通用能力评测集上实现 `100%` 比特级零回退（`0.0%` 差异）**。
+**StrataQ**（*Stratified QSA Evolving Tensor Memory*，Python 包名 `strataq`）为权重完全冻结的 **`Qwen/Qwen4-35B-A3B`** 与 **`Qwen/Qwen4-35B-A3B-FP8`** 提供千万 Token 级纯张量长期记忆能力。仅需 **`38.77 MiB`（`20.3M` 参数）的公开 QSA 校准适配器**与 **`<= 320 MiB` 的 GPU L1 活跃显存状态**，即可在 **LoCoMo 上取得 `94.0%`**（演化态 `90.0%`）、在 **`BEAM-10M`（`11.43M` 原始 Token）上取得 `70.0%` SOTA**、在**穿插长上下文纯张量跨期累计账本（`805.6K` Token / `40` 笔正负流水与远期承诺）上取得 `100.0%`（`12/12`）**、在 **`StrataQ-NovelBench-20M v2`（中英 40 部公开作品共 `3,328` 题，单书高达 `22.89M` Token）上取得 `93.45%`**，并在 **5 部中文网文零先验留出集**上分别取得 **`94.01%`**（`384` 题）与 **`91.99%`**（`1,984` 题扩题版，`identity_and_alias_evolution` 达 **`80.99%`**）——无需外部 RAG 数据库、记忆页零原文存储，且在 Artificial Analysis 全部 **`11/11` 项通用能力评测集上实现 `100%` 比特级零回退（`0.0%` 差异）**。
 
 > **⚠️ 免责声明与勘误邀请 / AI-Built Project Disclaimer**
 > - **中文说明**：本项目从架构演化、代码实现、数据处理到训练与评测流程，几乎全部由 **AI（Gemini 4 / Antigravity）** 自主完成。我们**不保证仓库中的每一项实验数据或每一处代码逻辑均完全无误**，其中可能仍存在疏漏或边界问题，**非常欢迎大家通过 GitHub Issue 或 PR 审阅并指正！**
@@ -54,37 +54,40 @@ TurboDecodeEngine + StrataQSmartMemoryRouter  ──►  关闭记忆时输出�
 
 | 评测基准 | 上下文规模 | StrataQ 原始态 (`FP8`) | StrataQ 演化态 (`FP8`) | StrataQ 原始态 (`BF16`) | 公开外部基线对比 |
 |---|---:|---:|---:|---:|---|
-| **LoCoMo** | ~25K tok | **`94.0%`** | `87.5%` | **`94.0%`** | Hindsight `92.0%` · Honcho `89.9%` · MemOS `88.83%` · OpenViking `82.86%` |
+| **LoCoMo** | ~25K tok | **`94.0%`** | **`90.0%`** | **`94.0%`** | Hindsight `92.0%` · Honcho `89.9%` · MemOS `88.83%` · OpenViking `82.86%` |
 | **PersonaMem-v2** | ~34K tok | **`72.0%`** | `70.0%` | **`68.0%`** | MemOS `40.58%` |
-| **HaluMem** | ~195K tok | **`94.0%`** | `87.5%` | **`90.0%`** | MemOS `80.91%` |
-| **LongMemEval-S** | ~115K tok | `84.0%` | **`87.5%`** | **`90.0%`** *(幻觉率 2%)* | Hindsight-20B `83.6%` · Hindsight-120B `89.0%` · MemOS `89.2%` |
+| **HaluMem** | ~195K tok | **`94.0%`** | **`90.0%`** | **`90.0%`** | MemOS `80.91%` |
+| **LongMemEval-S** | ~115K tok | `84.0%` | **`87.5%`** *(`n=40`: `85.0%`)* | **`90.0%`** *(幻觉率 2%)* | Hindsight-20B `83.6%` · Hindsight-120B `89.0%` · MemOS `89.2%` |
 | **BEAM (100K / 500K)** | 100K–500K tok | `60.0%` | `60.0%` | **`66.0%`** *(100K: `75.0%`)* | MemOS `56.75%` · Hindsight-500K `71.1%` · Hindsight-100K `75.0%` |
 | **BEAM-1M** | 1.02M tok | `46.0%` | — | **`60.0%`** | MemOS `56.75%` · Hindsight-1M `73.9%` |
 | **`BEAM-10M`** | **11.43M tok** | **`70.0%`** *(`247.56 ms` TTFT)* | **`70.0%`** *(`pro` `524K`)* | **`70.0%`** *(`349.03 ms` TTFT)* | **第一名 Hindsight `64.1%` (`+5.9%`)** · **MemOS `56.75%` (`+13.25%`)** |
+| **纯张量跨期累计账本** | **39K–805.6K tok** *(40 笔正负流水)* | — | **`100.0%`** *(`12/12`, `81 ms` TTFT)* | — | 穿插海量干扰会话的正负交易与远期承诺（`mem_off = 0.0%`） |
 
-> 在 **`BEAM-10M`（`11.43M` 原始 Token，20 条分层样本）** 上，`FP8`（`verbatim` 与 `evolving` `pro` `524K` 挡位）及 `BF16` 均在仅 **`313.59 MiB`（`<= 320 MiB`）** 活跃 GPU L1 显存下取得 **`70.0%`**，`memory_read=False` 消融得分为 **`0.0%`**。
+> 在 **`BEAM-10M`（`11.43M` 原始 Token，20 条分层样本）** 上，`FP8`（`verbatim` 与 `evolving` `pro` `524K` 挡位）及 `BF16` 均在仅 **`313.59 MiB`（`<= 320 MiB`）** 活跃 GPU L1 显存下取得 **`70.0%`**，`memory_read=False` 消融得分为 **`0.0%`**。在穿插长上下文干扰的**纯张量跨期累计账本评测**（`scripts/eval_cumulative_ledger_stress.py`，最高 `805.6K` Token / `849` 个 L2 页、`40` 笔分散增减流水 + 远期承诺时间边界 + 跨币种拒答陷阱）上取得 **`12/12 = 100.0%`**（峰值活跃 L1 仅 `27.47 MiB`，演化态下账本页 `0` 误删减）。
 
-### 2. `StrataQ-NovelBench-20M` — 2000 万 Token 级超长因果记忆评测（单文档实测高达 `22.89M` Token）
+### 2. `StrataQ-NovelBench-20M`（v1 与五千题级 v2）— 2000 万 Token 级超长因果记忆评测（单文档实测高达 `22.89M` Token）
 
-实测环境：**`NVIDIA RTX PRO 6000 Blackwell (96 GB VRAM)`**，**`Qwen/Qwen4-35B-A3B-FP8`**，`lifecycle="evolving"`（`recent_full_horizon=524K`，活跃 GPU L1 `<= 320 MiB`，`batch=5`），覆盖双语公开超长叙事集与零先验留出集两大基准：
+实测环境：**`NVIDIA RTX PRO 6000 Blackwell (96 GB VRAM)`**，**`Qwen/Qwen4-35B-A3B-FP8`**，`lifecycle="evolving"`（`recent_full_horizon=524K`，活跃 GPU L1 `<= 320 MiB`），完整覆盖 `v1` 基准与扩展至 **`5,312` 题的 `v2`** 双语公开长篇集及零先验留出集：
 
-| 评测套件 | 语料总规模（最大单书） | 题量 (S1 / S2) | 综合裁判分 | Stage-1 召回 | Stage-2 因果推理 | 不可逆物理约束 | 幻觉率 | 平均 TTFT | 峰值 GPU L1 | 关闭记忆消融 |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`StrataQ-NovelBench-20M`** *（中英双语 14 部公开书，含中英双 22M 史诗）* | **`45.57M` tok**（**`22.89M` tok**） | **`415`**（`257` / `158`） | **`93.25%`** | **`93.77%`** | **`92.41%`** | **`97.30%`** | **`4.34%`** | **`236.4 ms`** | **`313.59 MiB`** | `60.0%` *（古典先验）* |
-| **5 部中文网文零先验留出评测集** | **`14.26M` tok**（`4.14M` tok） | **`384`**（`258` / `126`） | **`89.58%`** | **`93.80%`** | **`80.95%`** | **`90.32%`** | `7.03%` | `262.9 ms` | **`313.59 MiB`** | **`0.0%`** *（绝对零先验）* |
+| 评测套件 | 语料总规模（最大单书） | 题量 (S1 / S2) | 综合裁判分 | Stage-1 召回 | Stage-2 因果 | 不可逆物理约束 | 身份与代号演化 | 幻觉率 | 平均 TTFT | 峰值 GPU L1 | 关闭记忆消融 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`StrataQ-NovelBench-20M v2`** *（中英双语 40 部公开书，含中英双 22M 史诗）* | **中英各超 `1 亿` 字/词**（**`22.89M` tok**） | **`3,328`**（`2,254` / `1,074`） | **`93.45%`** | **`95.16%`** | **`89.85%`** | **`92.24%`** | **`89.64%`** | **`4.03%`** | **`121.3 ms`** | **`313.59 MiB`** | `26.7%` *（古典先验）* |
+| **`StrataQ-NovelBench-20M v1`** *（中英双语 14 部公开书，含 22M 史诗）* | **`45.57M` tok**（**`22.89M` tok**） | **`415`**（`257` / `158`） | **`93.25%`** | **`93.77%`** | **`92.41%`** | **`97.30%`** | **`95.45%`** | **`4.34%`** | `236.4 ms` | **`313.59 MiB`** | `60.0%` *（古典先验）* |
+| **5 部中文网文零先验留出评测集 (`v1`)** | **`14.26M` tok**（`4.14M` tok） | **`384`**（`258` / `126`） | **`94.01%`** | **`97.67%`** | **`86.51%`** | **`93.55%`** | `62.50%` | **`5.47%`** | **`129.9 ms`** | **`313.57 MiB`** | **`0.0%`** *（绝对零先验）* |
+| **5 部中文网文零先验留出扩题集 (`v2`)** | **`14.26M` tok**（`4.14M` tok） | **`1,984`**（`1,327` / `657`） | **`91.99%`** | **`94.88%`** | **`86.15%`** | **`93.38%`** | **`80.99%`** | **`6.20%`** | **`119.7 ms`** | **`313.59 MiB`** | **`0.0%`** *（绝对零先验）* |
 
-**Stage-2 六大高难因果题型细分成绩（`FP8`, `evolving`）**：
+**Stage-2 六大高难因果题型细分成绩（`FP8`, `evolving`，千题级 `v2` 与 `v1` 对比）**：
 
-| Stage-2 高难因果题型 | `StrataQ-NovelBench-20M`（`158` 题） | 5 部中文网文零先验留出集（`126` 题） |
-|---|---:|---:|
-| `irreversible_physical_constraint` *（旗舰：不可逆物理约束）* | **`97.30%`**（`37`） | **`90.32%`**（`31`） |
-| `adversarial_abstention_trap` *（对抗拒答陷阱）* | **`100.00%`**（`23`） | **`93.33%`**（`15`） |
-| `epistemic_asymmetry_and_secrets` *（信息差与隐秘）* | **`96.67%`**（`30`） | **`83.87%`**（`31`） |
-| `identity_and_alias_evolution` *（身份伪装与头衔演化）* | **`95.45%`**（`22`） | `50.00%`（`16`） |
-| `temporal_spatial_invariant` *（跨卷时空不变量）* | **`90.48%`**（`21`） | **`86.67%`**（`15`） |
-| `cross_million_causal_chain` *（跨百万 Token 因果链）* | **`72.00%`**（`25`） | **`72.22%`**（`18`） |
+| Stage-2 高难因果题型 | `StrataQ-NovelBench-20M v2`（`1,074` 题） | 5 部零先验留出扩题集 `v2`（`657` 题） | 5 部零先验留出集 `v1`（`126` 题） |
+|---|---:|---:|---:|
+| `irreversible_physical_constraint` *（旗舰：不可逆物理约束）* | **`92.24%`**（`219`） | **`93.38%`**（`136`） | **`93.55%`**（`31`） |
+| `adversarial_abstention_trap` *（对抗拒答陷阱）* | **`99.49%`**（`195`） | **`94.44%`**（`90`） | **`86.67%`**（`15`） |
+| `epistemic_asymmetry_and_secrets` *（信息差与隐秘）* | **`94.74%`**（`152`） | **`90.57%`**（`106`） | **`93.55%`**（`31`） |
+| `identity_and_alias_evolution` *（身份伪装与头衔演化）* | **`89.64%`**（`193`） | **`80.99%`**（`142`） | `62.50%`（`16`） |
+| `temporal_spatial_invariant` *（跨卷时空不变量）* | **`81.29%`**（`155`） | **`78.89%`**（`90`） | **`80.00%`**（`15`） |
+| `cross_million_causal_chain` *（跨百万 Token 因果链）* | **`78.75%`**（`160`） | **`77.42%`**（`93`） | **`88.89%`**（`18`） |
 
-> **单文档 `22.89M` Token 实机证明与零泄露闭环**：在连续 **`22,888,432` Token** 的单一超长文档上（`12,728` 个纯张量 L2 页），活跃 GPU L1 始终锁定 **`313.59 MiB <= 320 MiB`**（平均 TTFT `236.4 ms`），且 Stage-A + Stage-B 演化整合共释放 **`6.26 GiB`** 主机内存（Stage A 释放 `5,148.3 MiB`、Stage B 释放 `1,107.9 MiB`，含 `559` 个稀疏锚点页与 `8` 个纯张量 `Changelog` 页）。配套的 5 部中文网文零先验留出集关闭记忆消融严格为 **`0.0%`**，充分排除基座预训练先验干扰。
+> **单文档 `22.89M` Token 实机证明与零泄露闭环**：在连续 **`22,888,432` Token** 的单一超长文档上（`10,247–12,728` 个纯张量 L2 页），活跃 GPU L1 始终锁定 **`313.59 MiB <= 320 MiB`**（批量平均 TTFT `121.3 ms`），且 Stage-A + Stage-B 演化整合共释放 **`6.01–6.26 GiB`** 主机内存（含 `787` 个稀疏锚点页与 `8` 个纯张量 `Changelog` 页）。配套的 5 部中文网文零先验留出集在 `384` 题（`94.01%`）与 `1,984` 题扩题版（`91.99%`，`identity_and_alias_evolution` 达 **`80.99%`**）上关闭记忆消融均严格为 **`0.0%`**，充分排除基座预训练先验干扰。
 
 ### 3. GPU L1 预算 × 上下文窗口实机扫描（Sweep A — `BEAM-10M`）
 
@@ -227,6 +230,8 @@ python scripts/serve_strataq_openai.py \
   --api-key-file /tmp/strataq_api.key \
   --memory-lifecycle evolving \
   --memory-profile auto \
+  --memory-bank-path ./strataq_l2_bank.safetensors \
+  --memory-bank-compact-int2 \
   --host 0.0.0.0 --port 8000
 ```
 
@@ -261,6 +266,18 @@ reply = post("/v1/chat/completions", {
     "messages": [{"role": "user", "content": "我的猫叫什么名字？我现在在哪里工作？"}],
 })
 print(reply["choices"][0]["message"]["content"])
+```
+
+#### 跨机器纯张量记忆持久化与迁移（`strataq-memory-v4-l2bank`）
+
+- **服务端自动加载 / 自动保存与 HTTP 接口**：启动时指定 `--memory-bank-path ./strataq_l2_bank.safetensors` 可在启动时自动加载已有 L2 纯张量页库，并在 `/v1/memory/append`、`/v1/memory/consolidate` 与退出时自动落盘（附加 `--memory-bank-compact-int2` 可将 4-bit 页在线转码为紧凑 2-bit，文件体积缩小约 2 倍；同时提供受 Bearer 鉴权保护的 `POST /v1/memory/save` 与 `POST /v1/memory/load` 按需导入导出）。
+- **Python API**（磁盘严格仅存数值张量——零 `.text` / `.token_ids`、零冗余扁平路由索引，加载时自动重建）：
+
+```python
+from strataq import load_strataq_l2_bank, save_strataq_l2_bank
+
+save_strataq_l2_bank("l2_bank.safetensors", bank, compact_int2=True)  # ~2x 更小便携导出，不修改内存中原页库
+restored_bank = load_strataq_l2_bank("l2_bank.safetensors")           # 加载时自动重建扁平路由索引
 ```
 
 ---

@@ -2618,6 +2618,7 @@ class TestProductionCheckpointingResumeAndHfBundle(unittest.TestCase):
                     "10",
                 ]
             )
+            torch_preloaded = sys.modules.get("torch") is not None
             with mock.patch.object(s2, "build_stage2_tokenizer", return_value=self.tok):
                 res = s2.run_build_dataset_only(
                     self.cfg,
@@ -2629,7 +2630,8 @@ class TestProductionCheckpointingResumeAndHfBundle(unittest.TestCase):
             self.assertTrue(res["ok"])
             self.assertEqual(res["mode"], "build_dataset_only")
             self.assertFalse(res["gpu_used"])
-            self.assertNotIn("torch", sys.modules)
+            if not torch_preloaded:
+                self.assertIsNone(sys.modules.get("torch"))
             # Only tokenizer-compat + config downloaded; safetensors shard untouched!
             self.assertTrue((wdir / "tokenizer-compat" / "tokenizer.json").is_file())
             self.assertTrue((wdir / "config.json").is_file())

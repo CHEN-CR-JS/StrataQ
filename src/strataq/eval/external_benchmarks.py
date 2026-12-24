@@ -56,6 +56,8 @@ EXTERNAL_BENCHMARK_NAMES: Final[tuple[str, ...]] = (
 NOVEL_BENCHMARK_NAMES: Final[tuple[str, ...]] = (
     "novelbench_user_5books",
     "novelbench_20m_zh_en",
+    "novelbench_user_5books_v2",
+    "novelbench_20m_zh_en_v2",
 )
 
 # Canonical benchmark -> candidate filename order in local/Drive `benchmarks/` directories
@@ -75,6 +77,14 @@ BENCHMARK_FILENAME_REGISTRY: Final[dict[str, tuple[str, ...]]] = {
     "novelbench_20m_zh_en": (
         "novelbench_20m_zh_en_eval.jsonl.gz",
         "novelbench_20m_zh_en_eval.jsonl",
+    ),
+    "novelbench_user_5books_v2": (
+        "novelbench_user_5books_v2_eval.jsonl.gz",
+        "novelbench_user_5books_v2_eval.jsonl",
+    ),
+    "novelbench_20m_zh_en_v2": (
+        "novelbench_20m_zh_en_v2_eval.jsonl.gz",
+        "novelbench_20m_zh_en_v2_eval.jsonl",
     ),
     "strataq_novelbench_20m": (
         "strataq_novelbench_20m_eval.jsonl.gz",

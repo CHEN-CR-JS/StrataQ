@@ -13,7 +13,7 @@
   1. **Lightweight Native QSA Calibration Adapter (`StrataQAdapterStack`, `best_strataq_adapter.safetensors`)**: Zero-initialized trainable overlay across all **10 QSA (`indexed_attention`) layers** (`{3, 7, 11, 15, 19, 23, 27, 31, 35, 39}`) with **`20,321,460` trainable parameters (~38.8 MiB BF16)** (`group_salience_scorer`, `indexer_q_adapter`, `readout_adapter`), keeping 100% of frozen backbone weights untouched.
   2. **Bounded L1/L2 Pure-Tensor Memory Hierarchy (`StrataQSessionState`, `StrataQL2PageBank`)**: `<= 320 MiB` active L1 state (salience-tiered Asym-INT4 core + KIVI INT2 background) backed by a pure-tensor L2 QSA page bank (`StrataQL2Page` strictly stores numeric tensors — zero `.text` or `.token_ids`).
   3. **Plan C Dual-Stage Version-Aware Evolving Memory (`lifecycle="evolving"`)**: Real-time **Stage A** (`< 2 ms`) pure-tensor anchor thinning keeping the newest cluster version untouched as full-detail `HEAD` while compacting superseded pages to high-salience 4-token groups, plus idle-time **Stage B** pure-tensor `Changelog` delta merge (`compact_evolving_clusters_idle`) co-loaded with `HEAD`.
-  4. **Verified Real-Hardware Results**: Dual-precision (`FP8` & `BF16`) **`BEAM-10M` `70.0%` SOTA** (including Blackwell 96GB Sweep B `524K pro` `lifecycle="evolving"` = `70.0%`), paired A/B general capability preservation (`0` regression), **`TurboDecodeEngine`**, `StrataQSmartMemoryRouter`, and **Huawei Ascend DaVinci NPU** co-design (`src/strataq/ascend/`).
+  4. **Verified Real-Hardware Results (`NVIDIA RTX PRO 6000 Blackwell 96GB`)**: `LoCoMo` **`94.0%`** (`90.0%` evolving), dual-precision (`FP8` & `BF16`) **`BEAM-10M` `70.0%` SOTA** (including Sweep B `524K pro` `lifecycle="evolving"` = `70.0%`), interleaved **Pure-Tensor Cumulative Temporal Ledger `12/12 = 100.0%`** (`805.6K` tok / `40` `±` events, `0` thinned ledger pages), **`StrataQ-NovelBench-20M v2`** (`3,328` open bilingual cases = **`93.45%`**, `IAE = 89.64%`, up to **`22.89M`** single-doc tokens), **5-Book Chinese Web-Fiction Zero-Prior Holdouts** (`384`-case `v1` = **`94.01%`**, `1,984`-case `v2` = **`91.99%`** with `IAE-142 = 80.99%`, `memory_read=False` = **`0.0%`**), Artificial Analysis **`11/11` paired A/B bit-exact zero regression** (`0.0%` delta, `100%` `StrataQSmartMemoryRouter` bypass), **`TurboDecodeEngine`** (`22.48` single-stream / `1,129.8 tok/s` `batch=64`), `StrataQSmartMemoryRouter`, and **Huawei Ascend DaVinci NPU** co-design (`src/strataq/ascend/`).
 - **Classic GDN-2 Parametric Memory Block & Hook Geometry (`src/strataq/backbone/`, `src/strataq/memory/block.py`)**:
   - Inside all **10 QSA layers** (`{3, 7, 11, 15, 19, 23, 27, 31, 35, 39}`), `attn_hyper_connection` mixes the 4 HC streams (`hc_count=4`) to a single `(B, T, 2048)` hidden state entering `self_attn`, which emits sigmoid-gated `(B, T, 4096)` immediately before `o_proj(4096 -> 2048)`.
   - `Qwen4MemoryBlock` (`450,931,360` trainable params ≈ ~902 MB BF16 adapter, **40 MiB** FP32 dynamic state `[1, 16, 256, 256] × 10`) attaches in parallel post-`attn_hyper_connection` / pre-`o_proj` with `SoftCapSiLU(τ=2.0)` gating while keeping all ~56B backbone weights frozen.
@@ -58,6 +58,8 @@ CHEN-CR-JS/StrataQ/  (Project: StrataQ)
 ├── .gitignore                                      # Blocks weights, caches, datasets, logs, and internal orchestration state
 ├── LICENSE                                         # MIT License
 ├── README.md                                       # StrataQ overview, clean-room MemT-1.0 attribution, CLI & 1-click Colab links
+├── README_ZH.md                                    # Simplified Chinese overview, verified benchmarks, CLI & Colab links
+├── README_HF.md                                    # Hugging Face Hub model card (`ccrok/StrataQ-Qwen4-35B-A3B`)
 ├── pyproject.toml                                  # Package `strataq` (+ `memt_qwen4` compat shim), CLI `strataq`/`strataq-qwen4`/`memt-qwen4`
 ├── configs/
 │   ├── qwen4_35b_a3b_strataq.json                  # Canonical Qwen/Qwen4-35B-A3B StrataQ config (BF16)
@@ -85,7 +87,8 @@ CHEN-CR-JS/StrataQ/  (Project: StrataQ)
 │   │   ├── strataq_adapter.py                      # StrataQAdapterStack (38.8 MiB BF16, 20.32M params, `strataq-v1-adapter` + legacy `memt-v3-adapter`)
 │   │   ├── memt_v3_adapter.py                      # Thin backward-compat re-export wrapper for `strataq_adapter`
 │   │   ├── qsa_parametric_cache.py                 # <= 320 MiB L1 pure-tensor state (`StrataQSessionState`, `strataq-memory-v3` + legacy `memt-memory-v3`)
-│   │   ├── qsa_l2_page_bank.py                     # Pure-tensor L2 page bank (`StrataQL2PageBank`) & Plan C `lifecycle="evolving"` (Stage A + Stage B)
+│   │   ├── qsa_l2_page_bank.py                     # Pure-tensor L2 page bank (`StrataQL2PageBank`), Plan C `lifecycle="evolving"`, Router v4.18 & `strataq-memory-v4-l2bank` (+ `compact_int2`) `.safetensors` persistence
+│   │   ├── auto_profile.py                         # Decoupled two-axis Host RAM -> L2 & GPU VRAM/window -> L1 hardware auto-profiler
 │   │   ├── turbo_decode.py                         # TurboDecodeEngine & StrataQSmartMemoryRouter
 │   │   ├── factual_lora_patch.py                   # Optional factual LoRA patch (`strataq-factual-lora-v1` + legacy `memt-factual-lora-v1`)
 │   │   └── over_refusal_patch.py                   # Optional orthogonal projection patch (`strataq-overrefusal-patch-v1` + legacy `memt-overrefusal-patch-v1`)
@@ -118,6 +121,7 @@ CHEN-CR-JS/StrataQ/  (Project: StrataQ)
 │   │   ├── metrics.py                              # Pure-Python exact/F1/update/abstention/rule/regression scorers
 │   │   ├── benchmarks.py                           # Canonical smoke suite ("kitten named memmy") & structured benchmarks
 │   │   ├── external_benchmarks.py                  # BEAM-10M, LongMemEval, LoCoMo, PersonaMem, HaluMem loaders
+│   │   ├── novel_causal_bench.py                   # StrataQ-NovelBench-20M schema, audit merger, leakage/trap guards & NovelCausalJudge
 │   │   ├── deepseek_judge.py                       # External judge harness
 │   │   └── runner.py                               # Unified evaluation & efficiency profiler
 │   └── colab/
@@ -138,9 +142,14 @@ CHEN-CR-JS/StrataQ/  (Project: StrataQ)
 │   └── 03_eval_strataq_qwen4.ipynb                 # Evaluation + snapshot test + report upload + auto-unassign
 ├── scripts/
 │   ├── train_and_eval_strataq.py                   # Primary StrataQ calibration, BEAM-10M / evolving-memory eval runner (+ `train_and_eval_memt_v3.py` compat wrapper)
-│   ├── serve_strataq_openai.py                     # OpenAI-compatible A/B & Universal Memory Sidecar + evolving-memory server (+ `serve_memt_v3_openai.py` compat wrapper)
+│   ├── serve_strataq_openai.py                     # OpenAI-compatible A/B & Universal Memory Sidecar + evolving-memory server (`--memory-bank-path`, `--memory-bank-compact-int2`, `/v1/memory/{save,load}`; + `serve_memt_v3_openai.py` compat wrapper)
 │   ├── stage2_real_qwen4_train.py                  # Full GDN-2 Stage 2/3 real Qwen4-35B-A3B-FP8 training & HF bundle exporter
 │   ├── run_route_b_cpu_harness.py                  # Route B paired A/B client harness (`RemoteStrataQClient`)
+│   ├── build_novel_20m_corpus_and_bench.py         # StrataQ-NovelBench-20M multi-million-token bilingual corpus & benchmark builder
+│   ├── eval_cumulative_ledger_stress.py            # Interleaved Pure-Tensor Cumulative Temporal Ledger stress evaluator (40 ± events)
+│   ├── eval_external_memory_suite.py               # Long-horizon external memory & NovelBench v1/v2 evaluation runner
+│   ├── eval_qwen4_capabilities_and_speed.py        # 11/11 Artificial Analysis paired A/B & TurboDecodeEngine throughput runner
+│   ├── sweep_strataq_context_windows.py            # GPU L1 (Sweep A) & Host-RAM L2 horizon (Sweep B) empirical sweep runner
 │   ├── ascend_bootstrap_and_serve.sh               # Huawei Ascend NPU bootstrap & server launcher
 │   ├── colab_bootstrap.sh                          # Colab-native uv bootstrapper (preserves preinstalled CUDA torch by default)
 │   └── colab_headless_run.py                       # Headless Colab CLI runner & `validate-kit` verifier
@@ -149,7 +158,7 @@ CHEN-CR-JS/StrataQ/  (Project: StrataQ)
     ├── test_strataq_v2_torch.py                    # PyTorch dual-tier Hopfield checks
     ├── test_strataq_v3_torch.py                    # PyTorch StrataQ L1 QSA calibration & snapshot checks
     ├── test_strataq_v4_torch.py                    # PyTorch L2 page bank + Plan C evolving consolidation checks
-    ├── unit/                                       # Pure-CPU & PyTorch unit tests (incl. `test_evolving_lifecycle.py` & `test_strataq_backward_compat.py`)
+    ├── unit/                                       # Pure-CPU & PyTorch unit tests (`test_evolving_lifecycle.py`, `test_novel_causal_bench.py`, `test_strataq_backward_compat.py`)
     └── e2e/                                        # Opaque-box E2E suite (Tiers 1–4)
 ```
 
@@ -163,7 +172,7 @@ CHEN-CR-JS/StrataQ/  (Project: StrataQ)
 | F2 | Colab GPU/RAM & Ascend NPU Resource Auto-Planner | Exact parameter/VRAM/HBM/host-RAM calculator across Colab SKUs (`T4`/`L4`/`A100_40GB`/`A100_80GB`/`G4_96GB`/`H100_80GB`) and Huawei Ascend DaVinci NPUs (`910B`/`910C`/`950`/`310P`). | VERIFIED |
 | F3 | Core Stable GDN-2 `Qwen4MemoryBlock` (Reference + PyTorch) | Exact Stable GDN-2 write/read, chunked WY (`WY_TILE_TOKENS=64`, `chunk_tokens=2048`), `StrataQRMSNormGated` (`SoftCapSiLU(τ=2.0)`), differentiable backward, pure-Python float64 reference oracle. | VERIFIED |
 | F4 | Appendix B.1–B.2 Memory Init & Modular Adapter Serialization | Log-uniform $\tau_{1/2} \in [2048, 32768]$ `decay_bias`, zero-WD decay param groups, modular `strataq-adapter-v1` (dual-accepting legacy `memt-adapter-v1` and `self_attn.(?:strataq|memt).` keys). | VERIFIED |
-| F5 | `.safetensors` Pure-Tensor Snapshot Codecs & Identity | `strataq-memory-v1` (40 MiB FP32 + SHA-256 identity), `strataq-memory-v2` (dual-tier Hopfield), `strataq-memory-v3` (`<= 320 MiB` salience-tiered L1) — all loaders dual-accept legacy `memt-memory-v{1,2,3}` snapshots. | VERIFIED |
+| F5 | `.safetensors` Pure-Tensor Snapshot Codecs & Identity | `strataq-memory-v1` (40 MiB FP32 + SHA-256 identity), `strataq-memory-v2` (dual-tier Hopfield), `strataq-memory-v3` (`<= 320 MiB` salience-tiered L1), and `strataq-memory-v4-l2bank` (pure-tensor L2 page bank persistence with optional ~2× smaller `compact_int2=True` portable mode, zero `.text`/`.token_ids` and zero duplicate flat-routing index on disk) — all loaders dual-accept legacy `memt-memory-v{1,2,3}` & `memt-memory-v4-l2bank` files. | VERIFIED |
 | F6 | `StrataQQwen4MoeForCausalLM` Backbone Wrapper & Hooks | `transformers >= 5.27.1` wrapper supporting `Qwen4MoeForCausalLM` & `Qwen4MoeForConditionalGeneration`, frozen backbone with autograd flow, `"sdpa"` enforcement, non-`Sequence` `nn.ModuleList` support. | VERIFIED |
 | F7 | Layer-2 PLE CPU Offload & 3-State Hybrid Cache Isolation | `_no_placement_params` CPU-resident PLE materialization (prevents 82 GB BF16 concat OOM & 20.5 GB/step PCIe thrash) + 3-state hybrid cache `reset_cache_for_chunk()`. | VERIFIED |
 | F8 | Dual Qwen4 Tokenizer, Chat Formatting & Response Parser | Supports `tokenizer-compat/` (zero `trust_remote_code`) and root `Qwen4Tokenizer`, `reasoning_effort`, `preserve_thinking`, `eos_token_id=[248046, 248044]`, `<think>` & tool-call parsing. | VERIFIED |
@@ -172,12 +181,12 @@ CHEN-CR-JS/StrataQ/  (Project: StrataQ)
 | F11 | SGLang `>= 1.0.0` & Huawei Ascend DaVinci NPU Backends | `strataq.sglang_adapter.qwen4_exp` serving contract + `strataq.ascend` (`W8A8 SmoothQuant + FRACTAL_NZ`, `TileLang-Ascend` 64 KiB UB GDN, CANN Fused MoE + `DeepEP`/`EPLB`, QSA `FIA`, `ACLGraph`). | VERIFIED |
 | F12 | Trajectory, Production Bilingual & Disjoint Eval Data Pipelines | 2048-token chunking, EOS=`248046` isolation, zero-leakage EN/ZH procedural memory + Parquet HF streaming (`FineWeb-Edu`, `Wikipedia EN/ZH`, `SQuAD v2`, `HotpotQA`), CPU-only `--build-dataset-only` `.jsonl.gz` pre-staging. | VERIFIED |
 | F13 | Frozen-Backbone CPT, Top-64 KL & StrataQ QSA Calibration | `StrataQTrainer`, `scripts/stage2_real_qwen4_train.py`, and `scripts/train_and_eval_strataq.py` (`20.32M` params / `38.8 MiB` BF16 `best_strataq_adapter.safetensors`), WSD schedule, periodic Drive checkpoints, graceful `--stop-trigger-file` hot GPU migration. | VERIFIED |
-| F14 | Evaluation Harness, External Benchmarks & OpenAI Evolving Server | Canonical smoke recall (`"kitten named memmy"`), `BEAM-10M` (`70.0%` SOTA), Artificial Analysis (`14/14` zero regression), `TurboDecodeEngine`, `scripts/serve_strataq_openai.py` (`/v1/chat/completions`, `/v1/memory/{augment,append,consolidate}`). | VERIFIED |
-| F15 | Unified CLI & Documentation | `python -m strataq` / `strataq` / `strataq-qwen4` (+ legacy `memt-qwen4` alias) and complete clean-room MIT docs. | VERIFIED |
+| F14 | Evaluation Harness, External Benchmarks & OpenAI Evolving Server | Canonical smoke recall (`"kitten named memmy"`), `LoCoMo` (`94.0%`), `BEAM-10M` (`70.0%` SOTA), `StrataQ-NovelBench-20M v1/v2` (`3,328` open cases `93.45%`, up to `22.89M` single-doc tokens; `384`/`1,984` zero-prior holdouts `94.01%`/`91.99%`, `IAE` `80.99%`), `Pure-Tensor Cumulative Temporal Ledger` (`12/12 = 100.0%`), Artificial Analysis (`11/11` paired A/B bit-exact zero regression, `0.0%` delta), `TurboDecodeEngine` (`22.48` single-stream / `1,129.8 tok/s` `batch=64`), `scripts/serve_strataq_openai.py` (`/v1/chat/completions`, `/v1/memory/{augment,append,consolidate,save,load}`, `--memory-bank-path`, `--memory-bank-compact-int2`). | VERIFIED |
+| F15 | Unified CLI, Hardware Auto-Profiler & Documentation | `python -m strataq` / `strataq` / `strataq-qwen4` (+ legacy `memt-qwen4` alias) including `auto-profile` (decoupled Axis 1 Host RAM -> L2 & Axis 2 GPU VRAM/window -> L1), plus `README.md`, `README_ZH.md`, `README_HF.md`, and complete clean-room MIT docs. | VERIFIED |
 | F16 | Drive ↔ GitHub ↔ HF Transfer Speed Benchmark Framework | `<0.01 CU` CPU transfer microbenchmark & storage-split recommender (`strataq.colab.benchmark`). | VERIFIED |
 | F17 | Double-Layer Quota-Safe Colab Controller & 300s-Safe Headless MCP Runner | `strataq.colab.{controller,headless_runner}`: detached async launch/poll (`< 300s`), inner `drive.flush_and_unmount()` + `runtime.unassign()`, outer `delete_runtime`, and `PYTEST_CURRENT_TEST` self-unassign guard. | VERIFIED |
 | F18 | Dual-Folder Drive Sync, Turnkey Notebooks & Colab Automation Kit | `strataq.colab.{drive_sync,notebook_builder}`, `scripts/{colab_bootstrap.sh,colab_headless_run.py}`, 4 deterministic notebooks (`00..03`), `docs/COLAB_AUTO_SETUP.md`, `.agents/skills/colab-autonomous-gpu/SKILL.md`, `configs/colab_mcp_config.example.json`. | VERIFIED |
-| F19 | Plan C Dual-Stage Version-Aware Evolving Memory (`lifecycle="evolving"`) | `StrataQL2PageBank` + `EvolvingConsolidationConfig`: Stage A real-time (`< 2 ms`) pure-tensor anchor thinning keeping `HEAD` full-detail + Stage B idle pure-tensor `Changelog` delta merge (`compact_evolving_clusters_idle`) wired into CLI eval and OpenAI server daemon. | VERIFIED |
+| F19 | Plan C Dual-Stage Version-Aware Evolving Memory (`lifecycle="evolving"`) & Router v4.18 | `StrataQL2PageBank` + `EvolvingConsolidationConfig`: Stage A real-time (`< 2 ms`) pure-tensor anchor thinning keeping `HEAD` full-detail + Stage B idle pure-tensor `Changelog` delta merge (`compact_evolving_clusters_idle`), Router v4.18 3-way numeric partition, pure-numeric `chapter_numbers`, `win_is_ledger` / `protect_additive_events` Cumulative Micro-Slicing, and Hybrid 78/22 multi-arc contiguous 4-token group slicing wired into CLI eval and OpenAI server daemon. | VERIFIED |
 
 ---
 
@@ -193,14 +202,15 @@ CHEN-CR-JS/StrataQ/  (Project: StrataQ)
 - **L1/L2 StrataQ Engine**:
   - `strataq.memory.strataq_adapter`: `STRATAQ_ADAPTER_FORMAT = "strataq-v1-adapter"` (loader also accepts `"memt-v3-adapter"`), `StrataQAdapterStack`, `StrataQQSAOverlayBlock`, `expected_strataq_param_count` (`20,321,460`).
   - `strataq.memory.qsa_parametric_cache`: `STRATAQ_SNAPSHOT_FORMAT = "strataq-memory-v3"` (loader also accepts `"memt-memory-v3"`), `StrataQSessionState`, `commit_sessions_to_strataq`, `generate_with_strataq`, `save_strataq_snapshot`, `load_strataq_snapshot`.
-  - `strataq.memory.qsa_l2_page_bank`: `EvolvingConsolidationConfig`, `StrataQL2Page` (strictly pure-numeric/tensor — zero `.text`/`.token_ids`), `StrataQL2PageBank`, `commit_sessions_to_strataq_bank`, `append_sessions_to_strataq_bank`, `compact_evolving_clusters_idle`, `route_l2_pages_for_query`, `assemble_l1_cache_for_query`.
+  - `strataq.memory.qsa_l2_page_bank`: `STRATAQ_L2_BANK_FORMAT = "strataq-memory-v4-l2bank"` (loader also accepts `"memt-memory-v4-l2bank"`), `EvolvingConsolidationConfig`, `StrataQL2Page` (strictly pure-numeric/tensor — zero `.text`/`.token_ids`), `StrataQL2PageBank`, `commit_sessions_to_strataq_bank`, `append_sessions_to_strataq_bank`, `compact_evolving_clusters_idle`, `route_l2_pages_for_query`, `assemble_l1_cache_for_query`, `save_strataq_l2_bank(..., compact_int2=...)`, `load_strataq_l2_bank`, `ensure_l2_bank_sys_cache` — including Router v4.18 3-way numeric partition, pure-numeric `chapter_numbers`, `win_is_ledger` / `protect_additive_events` Cumulative Micro-Slicing, and Hybrid 78/22 multi-arc contiguous 4-token group slicing.
+  - `strataq.memory.auto_profile`: `resolve_strataq_memory_profile`, `resolve_gpu_l1_budget`, `detect_host_ram_gib`, `detect_accelerator_vram_gib`, `format_auto_profile_report` (decoupled Axis 1 Host RAM -> L2 & Axis 2 GPU VRAM/window -> L1).
   - `strataq.memory.turbo_decode`: `TurboDecodeEngine`, `StrataQSmartMemoryRouter`.
 - **Classic GDN-2 Snapshot & Adapter Codecs**:
   - `strataq.snapshot`: `SNAPSHOT_FORMAT = "strataq-memory-v1"` (loader & identity verification also accept legacy `"memt-memory-v1"`), `SNAPSHOT_CODEC = "qwen4-text-raw-v1"`.
   - `strataq.memory.block`: `ADAPTER_FORMAT = "strataq-adapter-v1"` (loader also accepts `"memt-adapter-v1"` and `self_attn.(?:strataq|memt).` keys), `save_strataq_adapter` / `load_strataq_adapter`.
 
 ### 3. Unified CLI (`python -m strataq` / `strataq` / `strataq-qwen4` / legacy `memt-qwen4`)
-Subcommands: `validate-config`, `plan-resources`, `plan-ascend`, `prepare-data`, `train`, `eval`, `inspect-snapshot`, `benchmark-transfer`, `analyze-benchmark`, `build-notebooks`, `sync-drive`.
+Subcommands: `auto-profile`, `validate-config`, `plan-resources`, `plan-ascend`, `prepare-data`, `train`, `eval`, `inspect-snapshot`, `benchmark-transfer`, `analyze-benchmark`, `build-notebooks`, `sync-drive`.
 
 ### 4. Colab Quota-Safe Controller, Headless MCP/CLI Runner & Notebooks (`strataq.colab`)
 - Configurable constants: `DEFAULT_DRIVE_PROJECT_FOLDER_ID = os.environ.get("STRATAQ_DRIVE_FOLDER_ID", "YOUR_STRATAQ_DRIVE_FOLDER_ID")`, `DEFAULT_COLAB_NOTEBOOKS_FOLDER_ID = os.environ.get("STRATAQ_COLAB_NOTEBOOKS_FOLDER_ID", "YOUR_COLAB_NOTEBOOKS_FOLDER_ID")`, `COLAB_NOTEBOOK_MIME_TYPE = "application/vnd.google.colaboratory"`, `COLAB_MCP_ENDPOINT = "https://colaboratory.googleapis.com/mcp"`, `MCP_EXECUTE_CODE_TIMEOUT_SECONDS = 300`.

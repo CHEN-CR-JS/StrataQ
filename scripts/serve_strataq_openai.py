@@ -18,10 +18,12 @@ pure-tensor ``StrataQSessionState`` / ``StrataQL2PageBank`` on GPU/NPU, and expo
          and returns ready-to-send ``augmented_messages`` for any downstream backbone.
        - ``POST /v1/chat/completions`` with ``--upstream-base-url`` (``strataq-sidecar*`` or ``memt-sidecar*``)
          -> transparently enriches user prompts via ``Qwen4-StrataQ`` and forwards them downstream!
-  3. Live Dual-Stage Version-Aware Evolving Memory APIs:
+  3. Live Dual-Stage Version-Aware Evolving Memory & Pure-Tensor Persistence APIs:
        - ``POST /v1/memory/append`` -> creates/appends pure-tensor ``StrataQL2PageBank`` pages with ``<2ms``
          Stage-A anchor thinning.
        - ``POST /v1/memory/consolidate`` + background idle daemon -> runs Stage-B ``Changelog`` delta merge.
+       - ``POST /v1/memory/save`` & ``POST /v1/memory/load`` -> atomic ``.safetensors`` pure-tensor L2 bank
+         persistence (lossless or optional ``compact_int2`` ~2x portable export) with auto-load/auto-save.
   4. ``POST /v1/speed_benchmark`` -> exact 5-mode CUDA/NPU-synchronized TTFT & decode tok/s measurement.
 Strictly binds to ``127.0.0.1`` and requires a random one-time Bearer token (never logged in plaintext).
 """
@@ -53,6 +55,7 @@ __all__ = [
     "_ServerEngine",
     "_log",
     "_make_handler",
+    "build_arg_parser",
     "main",
 ]
 
@@ -109,6 +112,9 @@ class _ServerEngine:
         exec_dtype: Any | None = None,
         l1_token_budget: int = 54_784,
         memory_profile_info: dict[str, Any] | None = None,
+        memory_bank_path: str = "",
+        auto_save_memory_bank: bool = True,
+        memory_bank_compact_int2: bool = False,
     ) -> None:
         self.backbone = backbone
         self.cfg = cfg
@@ -121,6 +127,11 @@ class _ServerEngine:
         self.evolving_cfg = evolving_cfg
         self.l1_token_budget = max(1024, int(l1_token_budget))
         self.memory_profile_info = dict(memory_profile_info) if memory_profile_info is not None else None
+        self.memory_bank_path: str = str(memory_bank_path or "").strip()
+        self.auto_save_memory_bank: bool = bool(auto_save_memory_bank)
+        self.memory_bank_compact_int2: bool = bool(memory_bank_compact_int2)
+        self.last_memory_bank_save: dict[str, Any] | None = None
+        self.last_memory_bank_load: dict[str, Any] | None = None
         self.last_activity_ts: float = time.monotonic()
         self.bg_cache = bg_cache
         self.bg_total_tokens = int(bg_total_tokens)
@@ -132,12 +143,102 @@ class _ServerEngine:
         self.upstream_api_key = str(upstream_api_key or "").strip()
         self._lock = threading.Lock()
         self.request_count = 0
-        self.eos_ids = list(cfg.backbone.eos_token_id) if cfg.backbone.eos_token_id else [248046, 248044]
-        self._torch = importlib.import_module("torch")
-        self.exec_dtype = exec_dtype if exec_dtype is not None else self._torch.bfloat16
-        import train_and_eval_strataq as sq
+        self.eos_ids = list(cfg.backbone.eos_token_id) if (cfg is not None and getattr(cfg, "backbone", None) and cfg.backbone.eos_token_id) else [248046, 248044]
+        try:
+            self._torch = importlib.import_module("torch")
+        except ImportError:
+            self._torch = None
+        self.exec_dtype = exec_dtype if exec_dtype is not None else (self._torch.bfloat16 if self._torch is not None else None)
+        if self._torch is not None and backbone is not None:
+            import train_and_eval_strataq as sq
 
-        self.input_device = sq._infer_backbone_input_device(backbone, self._torch)
+            self.input_device = sq._infer_backbone_input_device(backbone, self._torch)
+        else:
+            self.input_device = "cpu"
+
+    def _resolve_memory_bank_path(self, raw_path: str = "") -> Path:
+        """Resolve and validate a safe L2 memory bank `.safetensors` path (blocks `..` traversal & out-of-scope writes)."""
+        req = str(raw_path or "").strip()
+        cfg_raw = str(getattr(self, "memory_bank_path", "") or "").strip()
+        if "\x00" in req or "\x00" in cfg_raw:
+            raise ValueError("Invalid memory bank path: NUL byte is not allowed")
+
+        if not req:
+            if not cfg_raw:
+                raise ValueError("No memory bank path specified and --memory-bank-path is not configured")
+            target = Path(cfg_raw).expanduser().resolve()
+        else:
+            norm_parts = [seg for seg in req.replace("\\", "/").split("/") if seg]
+            if ".." in norm_parts:
+                raise ValueError("Invalid memory bank path: '..' traversal is not allowed")
+            req_p = Path(req).expanduser()
+            if cfg_raw:
+                cfg_p = Path(cfg_raw).expanduser().resolve()
+                allowed_dir = cfg_p if cfg_p.is_dir() else cfg_p.parent
+                target = req_p.resolve() if req_p.is_absolute() else (allowed_dir / req_p).resolve()
+                if not target.is_relative_to(allowed_dir):
+                    raise ValueError(
+                        f"Memory bank path {str(target)!r} is outside allowed directory {str(allowed_dir)!r}"
+                    )
+            else:
+                target = req_p.resolve()
+
+        if target.exists() and target.is_dir():
+            raise ValueError(f"Memory bank path {str(target)!r} is a directory, expected a file path")
+        return target
+
+    def _save_memory_bank_unlocked(self, path: str = "", *, compact_int2: bool | None = None) -> dict[str, Any]:
+        from strataq.memory.qsa_l2_page_bank import save_strataq_l2_bank
+
+        if self.v4_bank is None:
+            raise ValueError("No active StrataQL2PageBank (v4_bank) to save")
+        target = self._resolve_memory_bank_path(path)
+        eff_compact = self.memory_bank_compact_int2 if compact_int2 is None else bool(compact_int2)
+        stats = save_strataq_l2_bank(target, self.v4_bank, compact_int2=eff_compact)
+        out = {"ok": True, **(dict(stats) if isinstance(stats, dict) else {"result": stats})}
+        self.last_memory_bank_save = {**out, "saved_at": time.time()}
+        return out
+
+    def save_memory_bank(self, path: str = "", *, compact_int2: bool | None = None) -> dict[str, Any]:
+        """Persist active `self.v4_bank` to a pure-tensor `.safetensors` file under `self._lock`."""
+        self.last_activity_ts = time.monotonic()
+        try:
+            with self._lock:
+                return self._save_memory_bank_unlocked(path, compact_int2=compact_int2)
+        finally:
+            self.last_activity_ts = time.monotonic()
+
+    def load_memory_bank(self, path: str = "") -> dict[str, Any]:
+        """Load a persisted pure-tensor `StrataQL2PageBank` `.safetensors` file under `self._lock`."""
+        from strataq.memory.qsa_l2_page_bank import load_strataq_l2_bank
+
+        self.last_activity_ts = time.monotonic()
+        try:
+            with self._lock:
+                target = self._resolve_memory_bank_path(path)
+                if not target.is_file():
+                    raise FileNotFoundError(f"Memory bank file not found: {target}")
+                bank = load_strataq_l2_bank(
+                    target,
+                    device="cpu",
+                    backbone=self.backbone,
+                    tokenizer=self.tokenizer,
+                )
+                self.v4_bank = bank
+                self.bg_total_tokens = int(getattr(bank, "total_committed_tokens", 0))
+                self.bg_state_mib = round(float(bank.total_kv_mib()), 2)
+                out = {
+                    "ok": True,
+                    "path": str(target),
+                    "pages": len(bank.pages),
+                    "total_committed_tokens": int(bank.total_committed_tokens),
+                    "l2_kv_mib": round(float(bank.total_kv_mib()), 4),
+                    "l2_routing_mib": round(float(bank.total_routing_mib()), 4),
+                }
+                self.last_memory_bank_load = {**out, "loaded_at": time.time()}
+                return out
+        finally:
+            self.last_activity_ts = time.monotonic()
 
     def append_memory_sessions(self, sessions: list[str]) -> dict[str, Any]:
         """Create or append sessions into `self.v4_bank` under `self._lock` with immediate Stage-A thinning."""
@@ -212,7 +313,14 @@ class _ServerEngine:
 
                 stats = self.v4_bank.lifecycle_stats(ecfg)
                 pending_b = bool(self.v4_bank.has_pending_stage_b(ecfg))
-                return {
+                auto_save_rep: dict[str, Any] | None = None
+                if self.memory_bank_path and self.auto_save_memory_bank:
+                    try:
+                        auto_save_rep = self._save_memory_bank_unlocked()
+                    except Exception as save_exc:
+                        _log(f"Auto-save memory bank warn after append: {save_exc}")
+                        auto_save_rep = {"ok": False, "error": f"{type(save_exc).__name__}: {save_exc}"}
+                res = {
                     "ok": True,
                     "action": action,
                     "appended_sessions": len(clean_sessions),
@@ -221,6 +329,9 @@ class _ServerEngine:
                     "lifecycle_stats": stats,
                     "report": op_report,
                 }
+                if auto_save_rep is not None:
+                    res["auto_save"] = auto_save_rep
+                return res
         finally:
             self.last_activity_ts = time.monotonic()
 
@@ -253,12 +364,22 @@ class _ServerEngine:
             )
             self.bg_state_mib = round(float(self.v4_bank.total_kv_mib()), 2)
             stats = self.v4_bank.lifecycle_stats(ecfg)
-            return {
+            auto_save_rep: dict[str, Any] | None = None
+            if self.memory_bank_path and self.auto_save_memory_bank:
+                try:
+                    auto_save_rep = self._save_memory_bank_unlocked()
+                except Exception as save_exc:
+                    _log(f"Auto-save memory bank warn after consolidate: {save_exc}")
+                    auto_save_rep = {"ok": False, "error": f"{type(save_exc).__name__}: {save_exc}"}
+            res = {
                 "ok": True,
                 **(dict(rep) if isinstance(rep, dict) else {"report": rep}),
                 "has_pending_stage_b": bool(self.v4_bank.has_pending_stage_b(ecfg)),
                 "lifecycle_stats": stats,
             }
+            if auto_save_rep is not None:
+                res["auto_save"] = auto_save_rep
+            return res
 
     def augment_memory_context(self, body: dict[str, Any]) -> dict[str, Any]:
         """Memory Sidecar API: synthesize a concise, verified <memory_context> briefing for ANY downstream model."""
@@ -707,6 +828,19 @@ def _make_handler(engine: _ServerEngine, api_key: str, shutdown_event: threading
                         "memory_lifecycle": getattr(engine.evolving_cfg, "lifecycle", None),
                         "memory_profile": getattr(engine, "memory_profile_info", None),
                         "lifecycle_stats": engine.v4_bank.lifecycle_stats(engine.evolving_cfg) if engine.v4_bank is not None else None,
+                        "memory_bank_path": engine.memory_bank_path or None,
+                        "loaded_l2_pages": len(engine.v4_bank.pages) if engine.v4_bank is not None else 0,
+                        "memory_bank": {
+                            "path": engine.memory_bank_path or None,
+                            "auto_save": bool(engine.auto_save_memory_bank),
+                            "compact_int2": bool(engine.memory_bank_compact_int2),
+                            "loaded": engine.v4_bank is not None,
+                            "pages": len(engine.v4_bank.pages) if engine.v4_bank is not None else 0,
+                            "l2_kv_mib": round(float(engine.v4_bank.total_kv_mib()), 4) if engine.v4_bank is not None else 0.0,
+                            "l2_routing_mib": round(float(engine.v4_bank.total_routing_mib()), 4) if engine.v4_bank is not None else 0.0,
+                            "last_save": engine.last_memory_bank_save,
+                            "last_load": engine.last_memory_bank_load,
+                        },
                         "request_count": engine.request_count,
                     },
                 )
@@ -743,6 +877,9 @@ def _make_handler(engine: _ServerEngine, api_key: str, shutdown_event: threading
             raw = self.rfile.read(clen) if clen > 0 else b"{}"
             try:
                 body = json.loads(raw.decode("utf-8"))
+                if not isinstance(body, dict):
+                    self._send_json(400, {"error": "JSON body must be an object"})
+                    return
             except Exception as exc:
                 self._send_json(400, {"error": f"invalid json: {exc}"})
                 return
@@ -785,6 +922,34 @@ def _make_handler(engine: _ServerEngine, api_key: str, shutdown_event: threading
                         self._send_json(202, {"status": "running", "job_id": _spawn_job(fn)})
                     else:
                         self._send_json(200, fn())
+                elif path == "/v1/memory/save":
+                    raw_path_val = body.get("path", "")
+                    if raw_path_val is None:
+                        req_path = ""
+                    elif isinstance(raw_path_val, str):
+                        req_path = raw_path_val
+                    else:
+                        raise ValueError("'path' must be a string")
+                    raw_compact = body.get("compact_int2")
+                    compact_arg = None if raw_compact is None else bool(raw_compact)
+                    fn = lambda: engine.save_memory_bank(req_path, compact_int2=compact_arg)
+                    if use_async:
+                        self._send_json(202, {"status": "running", "job_id": _spawn_job(fn)})
+                    else:
+                        self._send_json(200, fn())
+                elif path == "/v1/memory/load":
+                    raw_path_val = body.get("path", "")
+                    if raw_path_val is None:
+                        req_path = ""
+                    elif isinstance(raw_path_val, str):
+                        req_path = raw_path_val
+                    else:
+                        raise ValueError("'path' must be a string")
+                    fn = lambda: engine.load_memory_bank(req_path)
+                    if use_async:
+                        self._send_json(202, {"status": "running", "job_id": _spawn_job(fn)})
+                    else:
+                        self._send_json(200, fn())
                 elif path == "/v1/speed_benchmark":
                     d_tok = int(body.get("decode_tokens", 128))
                     reps = int(body.get("repeats", 3))
@@ -798,6 +963,12 @@ def _make_handler(engine: _ServerEngine, api_key: str, shutdown_event: threading
                     shutdown_event.set()
                 else:
                     self._send_json(404, {"error": "not_found"})
+            except ValueError as exc:
+                _log(f"Bad request on {path}: {exc}")
+                self._send_json(400, {"error": str(exc)})
+            except FileNotFoundError as exc:
+                _log(f"Not found on {path}: {exc}")
+                self._send_json(404, {"error": str(exc)})
             except Exception as exc:
                 _log(f"Request error on {path}: {exc}")
                 self._send_json(500, {"error": f"{type(exc).__name__}: {exc}"})
@@ -805,7 +976,7 @@ def _make_handler(engine: _ServerEngine, api_key: str, shutdown_event: threading
     return _Handler
 
 
-def main() -> int:
+def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Route B GPU/NPU OpenAI Server for StrataQ A/B Verification & Sidecar")
     parser.add_argument("--config", required=True)
     parser.add_argument("--weights-dir", required=True)
@@ -872,7 +1043,29 @@ def main() -> int:
         default=8.0,
         help="Foreground idle threshold in seconds before background Stage-B compaction runs",
     )
+    parser.add_argument(
+        "--memory-bank-path",
+        default="",
+        help="Optional .safetensors file path to auto-load StrataQL2PageBank on startup and auto-save on update/shutdown",
+    )
+    parser.add_argument(
+        "--auto-save-memory-bank",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Auto-save L2 bank after /v1/memory/append & /v1/memory/consolidate and on shutdown when --memory-bank-path is set",
+    )
+    parser.add_argument(
+        "--memory-bank-compact-int2",
+        action="store_true",
+        default=False,
+        help="Transcode 4-bit L2 pages to compact 2-bit when saving to disk (~2x smaller portable file)",
+    )
     parser.add_argument("--max-wall-minutes", type=float, default=165.0)
+    return parser
+
+
+def main() -> int:
+    parser = build_arg_parser()
     args = parser.parse_args()
 
     key_p = Path(args.api_key_file)
@@ -1029,7 +1222,19 @@ def main() -> int:
         exec_dtype=exec_dtype,
         l1_token_budget=eff_l1_budget,
         memory_profile_info=resolved_profile,
+        memory_bank_path=str(args.memory_bank_path or "").strip(),
+        auto_save_memory_bank=bool(args.auto_save_memory_bank),
+        memory_bank_compact_int2=bool(args.memory_bank_compact_int2),
     )
+
+    if engine.memory_bank_path and Path(engine.memory_bank_path).expanduser().is_file():
+        load_rep = engine.load_memory_bank()
+        _log(
+            f"Auto-loaded StrataQL2PageBank from {load_rep['path']} "
+            f"({load_rep['pages']} pages, {load_rep['total_committed_tokens']:,} tok, "
+            f"L2 KV={load_rep['l2_kv_mib']:.2f} MiB, routing={load_rep['l2_routing_mib']:.2f} MiB)"
+        )
+
     shutdown_event = threading.Event()
     idle_thread: threading.Thread | None = None
     if args.memory_lifecycle == "evolving":
@@ -1074,13 +1279,17 @@ def main() -> int:
                 "port": int(args.port),
                 "precision": cfg.backbone_precision,
                 "gpu": load_stats.get("gpu_name"),
-                "active_memory_tokens": bg_tot,
-                "active_memory_mib": bg_mib,
+                "active_memory_tokens": engine.bg_total_tokens,
+                "active_memory_mib": engine.bg_state_mib,
                 "memory_lifecycle": str(args.memory_lifecycle),
                 "memory_profile": resolved_profile["selected_profile"] if resolved_profile is not None else "explicit",
                 "l1_token_budget": eff_l1_budget,
                 "l2_recent_full_tokens": eff_recent_full,
                 "max_l2_kv_mib": float(args.max_l2_kv_mib),
+                "memory_bank_path": engine.memory_bank_path,
+                "auto_save_memory_bank": bool(engine.auto_save_memory_bank),
+                "memory_bank_compact_int2": bool(engine.memory_bank_compact_int2),
+                "loaded_l2_pages": len(engine.v4_bank.pages) if engine.v4_bank is not None else 0,
             },
             indent=2,
         ),
@@ -1097,6 +1306,16 @@ def main() -> int:
         srv.server_close()
         if idle_thread is not None:
             idle_thread.join(timeout=2.5)
+        if engine.v4_bank is not None and engine.memory_bank_path and engine.auto_save_memory_bank:
+            try:
+                save_rep = engine.save_memory_bank()
+                _log(
+                    f"Auto-saved StrataQL2PageBank on shutdown -> {save_rep.get('path')} "
+                    f"({save_rep.get('pages')} pages, {save_rep.get('mib')} MiB, "
+                    f"compact_int2={save_rep.get('compact_int2')})"
+                )
+            except Exception as save_exc:
+                _log(f"Auto-save memory bank on shutdown failed: {save_exc}")
         _log(f"Server shut down cleanly after {engine.request_count} requests.")
     return 0
 

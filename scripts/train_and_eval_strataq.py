@@ -70,12 +70,22 @@ from strataq.eval.novel_causal_bench import (  # noqa: E402
 from strataq.memory.qsa_l2_page_bank import (  # noqa: E402
     DEFAULT_L1_PAGE_BUDGET,
     DEFAULT_L2_PAGE_TOKENS,
+    DEFAULT_V4_ARCHIVE_QUERY_MEMORY_REMINDER,
+    DEFAULT_V4_CHAT_TIMELINE_REMINDER_ADDENDUM,
+    DEFAULT_V4_LEDGER_REMINDER_ADDENDUM,
+    DEFAULT_V4_PROSE_QUERY_MEMORY_REMINDER,
     DEFAULT_V4_QUERY_MEMORY_REMINDER,
     EvolvingConsolidationConfig,
+    _LEDGER_PRESENT_FUTURE_ANCHOR_RE,
+    _is_cumulative_ledger_query,
+    _is_massive_chat_archive_bank,
+    _is_public_chat_archive_bank,
+    _is_pure_prose_bank,
     assemble_l1_cache_for_query,
     commit_sessions_to_strataq_bank,
     compact_evolving_clusters_idle,
     estimate_v4_l1_state_bytes,
+    generate_with_strataq_cumulative_ledger,
     route_l2_pages_for_query,
 )
 from strataq.memory.qsa_parametric_cache import (  # noqa: E402
@@ -289,7 +299,7 @@ def _should_use_thinking_strataq(case: ExternalMemoryCase, mode: str, *, history
         return True
     if mode == "never":
         return False
-    if case.should_abstain:
+    if case.should_abstain or int((case.metadata or {}).get("stage", 0) or 0) >= 2:
         return True
     cat = case.category.lower()
     # On ultra-long (>32K) haystacks (LongMemEval-S / HaluMem / BEAM), enable brief Two-Phase <think>
@@ -307,6 +317,11 @@ def _should_use_thinking_strataq(case: ExternalMemoryCase, mode: str, *, history
             "time",
             "update",
             "reason",
+            "irreversible",
+            "epistemic",
+            "causal_chain",
+            "alias",
+            "evolution",
             "persona",
             "pref",
             "health",
@@ -423,7 +438,9 @@ def _generate_batch_with_strataq(
             reasoning_effort=reasoning_effort,
             max_new_tokens=int(sp0.get("max_new_tokens", 224)),
             think_budget=int(sp0.get("think_budget", 512)),
-            query_memory_reminder=query_memory_reminder,
+            query_memory_reminder=(
+                sp0["query_memory_reminder"] if "query_memory_reminder" in sp0 else query_memory_reminder
+            ),
         )
         return [res0]
 
@@ -446,7 +463,9 @@ def _generate_batch_with_strataq(
                     reasoning_effort=reasoning_effort,
                     max_new_tokens=int(sp.get("max_new_tokens", 224)),
                     think_budget=int(sp.get("think_budget", 512)),
-                    query_memory_reminder=query_memory_reminder,
+                    query_memory_reminder=(
+                        sp["query_memory_reminder"] if "query_memory_reminder" in sp else query_memory_reminder
+                    ),
                 )
             )
             if torch_fb.cuda.is_available():
@@ -535,8 +554,9 @@ def _generate_batch_with_strataq(
             if eff_mem:
                 any_active_mem = True
             msgs: list[dict[str, str]] = []
-            if eff_mem and query_memory_reminder:
-                msgs.append({"role": "system", "content": query_memory_reminder})
+            sp_reminder = sp["query_memory_reminder"] if "query_memory_reminder" in sp else query_memory_reminder
+            if eff_mem and sp_reminder:
+                msgs.append({"role": "system", "content": sp_reminder})
             msgs.append({"role": "user", "content": clean_q})
             prompt = tokenizer.chat_adapter.format_messages(
                 msgs,
@@ -1046,7 +1066,9 @@ def _generate_batch_with_strataq(
                         reasoning_effort=reasoning_effort,
                         max_new_tokens=int(sp.get("max_new_tokens", 224)),
                         think_budget=int(sp.get("think_budget", 512)),
-                        query_memory_reminder=query_memory_reminder,
+                        query_memory_reminder=(
+                            sp["query_memory_reminder"] if "query_memory_reminder" in sp else query_memory_reminder
+                        ),
                     )
                 )
                 if b_idx < len(single_caches):
@@ -1134,6 +1156,260 @@ def _append_partial_conv_checkpoint(
             pass
 
 
+def _resolve_case_answer_budget(
+    category: str,
+    *,
+    max_new_tokens: int,
+    is_novel_s2: bool = False,
+    is_public_chat_archive: bool = False,
+) -> int:
+    """Compute task-appropriate answer token budget (concise 256-320 tok on non-Stage-2 timeline ordering)."""
+    cat_low = str(category or "").lower()
+    base_tok = int(max_new_tokens)
+    if any(k in cat_low for k in ("summar", "event_order")):
+        return max(base_tok, 1792)
+    if is_public_chat_archive and not is_novel_s2:
+        if any(
+            k in cat_low
+            for k in (
+                "instruction_follow",
+                "preference",
+                "contradict",
+                "persona",
+                "multi_session",
+                "multi-session",
+                "open_domain",
+                "update",
+            )
+        ):
+            return max(base_tok, 640)
+        return base_tok
+    if is_novel_s2:
+        return max(base_tok, 1536)
+    if any(k in cat_low for k in ("timeline", "ordering")):
+        return min(max(base_tok, 512), 576) if base_tok >= 128 else base_tok
+    if any(
+        k in cat_low
+        for k in (
+            "instruction_follow",
+            "preference",
+            "contradict",
+            "persona",
+            "multi_session",
+            "multi-session",
+            "multihop",
+            "multi_hop",
+            "alias",
+            "evolution",
+            "open_domain",
+            "update",
+        )
+    ):
+        return max(base_tok, 768)
+    return base_tok
+
+
+def _resolve_case_reasoning_effort(
+    category: str,
+    *,
+    use_thinking: bool,
+    should_abstain: bool = False,
+    is_novel_s2: bool = False,
+    is_pure_prose: bool = False,
+    is_public_chat_archive: bool = False,
+    query_text: str = "",
+) -> tuple[str, int]:
+    """Select reasoning effort & think budget (chat timeline uses crisp v3 'low'/512; ledger uses 'high'/1536)."""
+    if not use_thinking:
+        return "off", 512
+    cat_low = str(category or "").lower()
+    if query_text and _is_cumulative_ledger_query(query_text):
+        return "high", 1536
+    if is_public_chat_archive and not is_novel_s2:
+        is_hard_ar = bool(should_abstain) or any(
+            k in cat_low
+            for k in (
+                "temporal",
+                "time",
+                "multi-session",
+                "multi_session",
+                "event_order",
+                "update",
+                "abstain",
+                "abstention",
+                "boundary",
+                "contradict",
+                "conflict",
+            )
+        )
+        return ("high", 768) if is_hard_ar else ("low", 512)
+    if (not is_pure_prose) and (not is_novel_s2) and (not should_abstain) and ("timeline" in cat_low) and ("event_order" not in cat_low):
+        return "low", 512
+    is_hard_reason = (
+        bool(should_abstain)
+        or bool(is_novel_s2)
+        or any(
+            k in cat_low
+            for k in (
+                "temporal",
+                "time",
+                "timeline",
+                "multi-session",
+                "multi_session",
+                "multihop",
+                "multi_hop",
+                "alias",
+                "evolution",
+                "event_order",
+                "update",
+                "abstain",
+                "abstention",
+                "boundary",
+                "contradict",
+                "conflict",
+            )
+        )
+    )
+    if is_hard_reason:
+        return "high", 768
+    return "low", 512
+
+
+def _resolve_v4_query_memory_reminder(
+    v4_bank: Any,
+    category: str = "",
+    *,
+    query_text: str = "",
+) -> str | None:
+    """Select reminder across 3 disjoint regimes (prose, public chat/archive, dense chat) + optional ledger addendum."""
+    if v4_bank is None:
+        return None
+    cat_low = str(category or "").lower()
+    if _is_pure_prose_bank(v4_bank):
+        base_rem: str | None = DEFAULT_V4_PROSE_QUERY_MEMORY_REMINDER
+    elif _is_public_chat_archive_bank(v4_bank):
+        base_rem = DEFAULT_V4_ARCHIVE_QUERY_MEMORY_REMINDER
+    elif ("timeline" in cat_low) and ("event_order" not in cat_low):
+        base_rem = None
+    else:
+        base_rem = DEFAULT_V4_QUERY_MEMORY_REMINDER
+
+    if query_text and _is_cumulative_ledger_query(query_text):
+        has_ledger_bank = bool(any(any(getattr(p, "win_is_ledger", ())) for p in getattr(v4_bank, "pages", ())))
+        if has_ledger_bank or bool(_LEDGER_PRESENT_FUTURE_ANCHOR_RE.search(query_text)):
+            return (base_rem + DEFAULT_V4_LEDGER_REMINDER_ADDENDUM) if base_rem else DEFAULT_V4_LEDGER_REMINDER_ADDENDUM.strip()
+    return base_rem
+
+
+def _group_case_plans_for_batch_eval(
+    case_plans: Sequence[dict[str, Any]],
+) -> OrderedDict[tuple[bool, str], list[dict[str, Any]]]:
+    """Group cases by ``(use_th, eff_reason)`` and stably sort by ``(is_novel_s2, case_ans_budget)``.
+
+    Avoids straggler decode padding when short Stage-1 cases share a ``(True, "high")`` batch with
+    long Stage-2 causal cases, while keeping ``orig_idx`` intact for exact report ordering.
+    """
+    by_mode: OrderedDict[tuple[bool, str], list[dict[str, Any]]] = OrderedDict()
+    has_s2 = any(bool(p.get("is_novel_s2", False)) for p in case_plans)
+    has_non_ar = any(not bool(p.get("is_public_chat_archive", False)) for p in case_plans)
+    for plan_item in case_plans:
+        by_mode.setdefault((bool(plan_item["use_th"]), str(plan_item["eff_reason"])), []).append(plan_item)
+    if has_s2 or has_non_ar:
+        for grp_items in by_mode.values():
+            grp_items.sort(
+                key=lambda item: (bool(item.get("is_novel_s2", False)), int(item.get("case_ans_budget", 0)))
+            )
+    return by_mode
+
+
+def _estimate_conversation_tokens(conv_cases: Sequence[ExternalMemoryCase]) -> int:
+    """Fast O(N_sessions) token count estimator for deterministic LPT conversation sharding."""
+    if not conv_cases:
+        return 0
+    sess_holder = next((x for x in conv_cases if x.sessions), conv_cases[0])
+    md = getattr(sess_holder, "metadata", None) or {}
+    for k in ("estimated_tokens", "book_tokens", "total_tokens", "corpus_tokens"):
+        val = md.get(k)
+        if val is not None:
+            try:
+                iv = int(val)
+                if iv > 0:
+                    return iv
+            except (TypeError, ValueError):
+                pass
+    sessions = getattr(sess_holder, "sessions", ()) or ()
+    est_chars = sum(len(s.text) for s in sessions)
+    if est_chars <= 0:
+        return 0
+    sample = ""
+    for s in sessions:
+        if s.text:
+            sample = s.text[:4096]
+            break
+    if not sample:
+        return max(1, int(round(est_chars / 3.0)))
+    cjk_n = sum(1 for ch in sample if "\u4e00" <= ch <= "\u9fff")
+    cjk_frac = float(cjk_n) / float(len(sample))
+    chars_per_tok = 1.15 * cjk_frac + 3.8 * (1.0 - cjk_frac)
+    return max(1, int(round(float(est_chars) / max(0.5, chars_per_tok))))
+
+
+def _shard_conversation_groups_lpt(
+    grouped: OrderedDict[str, list[ExternalMemoryCase]],
+    *,
+    shard_index: int = 0,
+    shard_count: int = 1,
+) -> OrderedDict[str, list[ExternalMemoryCase]]:
+    """Deterministically partition ``grouped`` conversations across ``shard_count`` balanced LPT bins.
+
+    - When ``shard_count == 1``: returns ``grouped`` unchanged (100% bit-exact legacy order).
+    - When ``shard_count > 1``: weights each conversation by
+      ``estimated_cost = len(cases_in_conv) * 14.0 + est_conv_tokens / 110.0``,
+      sorts ``(cost, conv_id)`` descending, assigns greedily to the lightest bin, and preserves
+      exact original conversation order inside each shard.
+    """
+    n_shards = int(shard_count)
+    s_idx = int(shard_index)
+    if n_shards < 1:
+        raise ValueError(f"conv_shard_count must be >= 1, got {shard_count}")
+    if not (0 <= s_idx < n_shards):
+        raise ValueError(f"conv_shard_index must satisfy 0 <= idx < {n_shards}, got {shard_index}")
+    if n_shards == 1:
+        return grouped
+
+    orig_order = list(grouped.items())
+    scored: list[tuple[float, str, int]] = []
+    for orig_pos, (conv_id, conv_cases) in enumerate(orig_order):
+        est_toks = _estimate_conversation_tokens(conv_cases)
+        est_cost = float(len(conv_cases)) * 14.0 + float(est_toks) / 110.0
+        scored.append((est_cost, str(conv_id), orig_pos))
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+
+    bin_loads = [0.0] * n_shards
+    bins: list[list[tuple[int, str]]] = [[] for _ in range(n_shards)]
+    for est_cost, conv_id, orig_pos in scored:
+        best_b = min(range(n_shards), key=lambda bi: (bin_loads[bi], bi))
+        bin_loads[best_b] += est_cost
+        bins[best_b].append((orig_pos, conv_id))
+
+    chosen = sorted(bins[s_idx], key=lambda item: item[0])
+    out: OrderedDict[str, list[ExternalMemoryCase]] = OrderedDict()
+    for _, conv_id in chosen:
+        out[conv_id] = grouped[conv_id]
+    return out
+
+
+def _filter_cases_by_category(
+    cases: Sequence[ExternalMemoryCase],
+    category_filter: str,
+) -> list[ExternalMemoryCase]:
+    """Filter cases by comma-separated case-insensitive category substrings (empty = 100% no-op)."""
+    terms = [tok.strip().lower() for tok in str(category_filter or "").split(",") if tok.strip()]
+    if not terms:
+        return list(cases)
+    return [c for c in cases if any(t in str(c.category or "").lower() for t in terms)]
+
+
 def evaluate_benchmark_strataq(
     backbone: Any,
     cfg: StrataQConfig,
@@ -1162,6 +1438,9 @@ def evaluate_benchmark_strataq(
     resume_checkpoint_path: Path | None = None,
     eval_drive: Any | None = None,
     drive_eval_folder_id: str = "",
+    conv_shard_index: int = 0,
+    conv_shard_count: int = 1,
+    category_filter: str = "",
 ) -> dict[str, Any]:
     torch = importlib.import_module("torch")
     if isinstance(jsonl_path, list) or str(jsonl_path).endswith(".parquet"):
@@ -1169,6 +1448,14 @@ def evaluate_benchmark_strataq(
         all_cases = load_beam_parquet_cases(pq_paths, tier_name=bench_name, benchmark_name=bench_name)
     else:
         all_cases = load_external_cases_jsonl(jsonl_path, limit=None)
+    cat_filter_str = str(category_filter or "").strip()
+    if cat_filter_str:
+        before_n = len(all_cases)
+        all_cases = _filter_cases_by_category(all_cases, cat_filter_str)
+        _log(
+            f"[{bench_name}] Applied --category-filter={cat_filter_str!r}: "
+            f"kept {len(all_cases)}/{before_n} cases"
+        )
     # For ultra-long multi-question benchmarks (BEAM-1M / BEAM-10M), deterministically group by first K
     # complete conversations covering all categories & >= max_cases so each 1M/10M bank is committed once
     # and reused across all its probing questions across every BEAM ability!
@@ -1188,11 +1475,59 @@ def evaluate_benchmark_strataq(
     else:
         cases = ext_eval._stratified_select_cases(all_cases, max_cases)
     if not cases:
-        return {"benchmark": bench_name, "num_cases": 0, "error": "empty benchmark file"}
+        empty_res: dict[str, Any] = {
+            "benchmark": bench_name,
+            "num_cases": 0,
+            "error": (
+                f"no cases matched category_filter={cat_filter_str!r}"
+                if cat_filter_str
+                else "empty benchmark file"
+            ),
+        }
+        if cat_filter_str:
+            empty_res["category_filter"] = cat_filter_str
+        return empty_res
 
     grouped: OrderedDict[str, list[ExternalMemoryCase]] = OrderedDict()
     for c in cases:
         grouped.setdefault(c.conversation_id, []).append(c)
+
+    n_shards = int(conv_shard_count)
+    s_idx = int(conv_shard_index)
+    if n_shards > 1:
+        total_convs_all = len(grouped)
+        grouped = _shard_conversation_groups_lpt(grouped, shard_index=s_idx, shard_count=n_shards)
+        cases = [c for clist in grouped.values() for c in clist]
+        _log(
+            f"[{bench_name}] LPT conversation shard {s_idx}/{n_shards}: "
+            f"assigned {len(grouped)}/{total_convs_all} conversations ({len(cases)} cases)"
+        )
+        if not grouped:
+            return {
+                "benchmark": bench_name,
+                "conv_shard_index": s_idx,
+                "conv_shard_count": n_shards,
+                "num_cases": 0,
+                "num_conversations": 0,
+                "judge_accuracy_pct": None,
+                "judge_non_adversarial_pct": None,
+                "judge_hallucination_pct": None,
+                "judge_ablation_memory_off_pct": None,
+                "ablation_off_correct": 0,
+                "ablation_off_total": 0,
+                "judge_by_category_pct": {},
+                "det_contains_pct": 0.0,
+                "det_token_f1_pct": 0.0,
+                "competitor_baselines_pct": BENCHMARK_COMPETITOR_BASELINES.get(bench_name, {}),
+                "snapshot_audit": {},
+                "mean_state_mib": 0.0,
+                "max_state_mib": 0.0,
+                "mean_ttft_ms": 0.0,
+                "elapsed_s": 0.0,
+                "cases": [],
+            }
+    elif n_shards < 1 or s_idx != 0:
+        raise ValueError(f"Invalid conv shard configuration: index={s_idx}, count={n_shards}")
 
     input_device = _infer_backbone_input_device(backbone, torch)
     eos_ids = list(cfg.backbone.eos_token_id) if cfg.backbone.eos_token_id else [248046, 248044]
@@ -1368,6 +1703,8 @@ def evaluate_benchmark_strataq(
 
         # 3. Answer every question in this conversation via <1.5 ms cache fork (L1) or <20 ms L2->L1 routing!
         eff_batch_sz = max(1, int(eval_batch_size))
+        is_pub_archive_conv = bool(v4_bank is not None and _is_public_chat_archive_bank(v4_bank))
+        is_prose_conv = bool(v4_bank is not None and _is_pure_prose_bank(v4_bank))
         case_plans: list[dict[str, Any]] = []
         for idx_c, c in enumerate(conv_cases):
             use_th = _should_use_thinking_strataq(c, thinking_mode, history_tokens=hist_tokens)
@@ -1376,56 +1713,29 @@ def evaluate_benchmark_strataq(
             is_novel_s2 = int(c.metadata.get("stage", 0) or 0) >= 2 or any(
                 k in cat_low for k in ("irreversible", "epistemic", "causal_chain", "alias_evolution", "abstention_trap")
             )
-            case_ans_budget = (
-                max(int(max_new_tokens), 1792)
-                if any(k in cat_low for k in ("summar", "event_order"))
-                else max(int(max_new_tokens), 640)
-                if (
-                    is_novel_s2
-                    or any(
-                        k in cat_low
-                        for k in (
-                            "instruction_follow",
-                            "preference",
-                            "contradict",
-                            "persona",
-                            "multi_session",
-                            "multi-session",
-                            "open_domain",
-                            "update",
-                        )
-                    )
-                )
-                else int(max_new_tokens)
+            case_ans_budget = _resolve_case_answer_budget(
+                c.category,
+                max_new_tokens=int(max_new_tokens),
+                is_novel_s2=is_novel_s2,
+                is_public_chat_archive=is_pub_archive_conv,
             )
-            is_hard_reason = (
-                c.should_abstain
-                or is_novel_s2
-                or any(
-                    k in cat_low
-                    for k in (
-                        "temporal",
-                        "time",
-                        "multi-session",
-                        "multi_session",
-                        "event_order",
-                        "update",
-                        "abstain",
-                        "abstention",
-                        "boundary",
-                        "contradict",
-                        "conflict",
-                    )
-                )
+            eff_reason, eff_th_budget = _resolve_case_reasoning_effort(
+                c.category,
+                use_thinking=use_th,
+                should_abstain=bool(c.should_abstain),
+                is_novel_s2=bool(is_novel_s2),
+                is_pure_prose=is_prose_conv,
+                is_public_chat_archive=is_pub_archive_conv,
+                query_text=clean_q,
             )
-            eff_reason = "high" if (use_th and is_hard_reason) else ("low" if use_th else "off")
-            eff_th_budget = 768 if eff_reason == "high" else 512
             case_plans.append(
                 {
                     "orig_idx": idx_c,
                     "case": c,
                     "use_th": use_th,
                     "clean_q": clean_q,
+                    "is_novel_s2": bool(is_novel_s2),
+                    "is_public_chat_archive": is_pub_archive_conv,
                     "case_ans_budget": case_ans_budget,
                     "eff_reason": eff_reason,
                     "eff_th_budget": eff_th_budget,
@@ -1453,6 +1763,8 @@ def evaluate_benchmark_strataq(
                     dtype=torch.bfloat16,
                     high_tier_page_ids=r_stats.get("high_tier_pids"),
                     full_page_ids=r_stats.get("full_page_ids"),
+                    page_group_masks=r_stats.get("page_group_masks"),
+                    rerotate_native_subset=bool(float(r_stats.get("cumulative_ledger_mode", 0.0)) > 0.5),
                 )
                 first_qsa_li = v4_bank.qsa_layer_indices[0]
                 actual_l1_kv_len = int(qb_cache.layers[first_qsa_li].keys.shape[2])
@@ -1466,6 +1778,8 @@ def evaluate_benchmark_strataq(
                     / (1024.0 * 1024.0),
                     2,
                 )
+                r_stats = dict(r_stats)
+                r_stats["_selected_page_ids"] = list(sel_pids)
                 return qb_cache, qt_tok, r_stats, c_ret_kv, c_st_mib, False
             return (
                 base_cache,
@@ -1476,32 +1790,59 @@ def evaluate_benchmark_strataq(
                 True,
             )
 
+        v4_query_reminder = _resolve_v4_query_memory_reminder(v4_bank)
         solved_by_idx: dict[int, tuple[str, float, dict[str, Any], int, float]] = {}
         if eff_batch_sz <= 1:
             for plan_item in case_plans:
                 q_base_cache, q_total_tok, route_stats, case_retained_kv, case_state_mib, _ = _prepare_case_l1(
                     plan_item
                 )
-                pred, ttft_ms = generate_with_strataq(
-                    backbone,
-                    tokenizer,
-                    base_cache=q_base_cache,
-                    total_committed_tokens=q_total_tok,
-                    query=plan_item["clean_q"],
-                    input_device=input_device,
-                    eos_token_ids=eos_ids,
-                    adapter=(None if v4_bank is not None else adapter),
-                    memory_read=True,
-                    use_thinking=plan_item["use_th"],
-                    reasoning_effort=plan_item["eff_reason"],
-                    max_new_tokens=plan_item["case_ans_budget"],
-                    think_budget=plan_item["eff_th_budget"],
-                    query_memory_reminder=(DEFAULT_V4_QUERY_MEMORY_REMINDER if v4_bank is not None else None),
-                )
-                if v4_bank is not None:
+                if v4_bank is not None and float(route_stats.get("cumulative_ledger_mode", 0.0)) > 0.5:
                     del q_base_cache
-                    if torch.cuda.is_available():
-                        torch.cuda.empty_cache()
+                    pred, ttft_ms, case_state_mib = generate_with_strataq_cumulative_ledger(
+                        backbone,
+                        tokenizer,
+                        v4_bank,
+                        route_stats.get("_selected_page_ids") or (),
+                        route_stats,
+                        query=plan_item["clean_q"],
+                        input_device=input_device,
+                        eos_token_ids=eos_ids,
+                        dtype=torch.bfloat16,
+                        window_pages=1,
+                        max_new_tokens=max(512, int(plan_item["case_ans_budget"])),
+                        think_budget=int(plan_item["eff_th_budget"]),
+                        query_memory_reminder=_resolve_v4_query_memory_reminder(
+                            v4_bank,
+                            category=plan_item["case"].category,
+                            query_text=plan_item["clean_q"],
+                        ),
+                    )
+                else:
+                    pred, ttft_ms = generate_with_strataq(
+                        backbone,
+                        tokenizer,
+                        base_cache=q_base_cache,
+                        total_committed_tokens=q_total_tok,
+                        query=plan_item["clean_q"],
+                        input_device=input_device,
+                        eos_token_ids=eos_ids,
+                        adapter=(None if v4_bank is not None else adapter),
+                        memory_read=True,
+                        use_thinking=plan_item["use_th"],
+                        reasoning_effort=plan_item["eff_reason"],
+                        max_new_tokens=plan_item["case_ans_budget"],
+                        think_budget=plan_item["eff_th_budget"],
+                        query_memory_reminder=_resolve_v4_query_memory_reminder(
+                            v4_bank,
+                            category=plan_item["case"].category,
+                            query_text=plan_item["clean_q"],
+                        ),
+                    )
+                    if v4_bank is not None:
+                        del q_base_cache
+                        if torch.cuda.is_available():
+                            torch.cuda.empty_cache()
                 solved_by_idx[plan_item["orig_idx"]] = (
                     pred,
                     ttft_ms,
@@ -1510,9 +1851,7 @@ def evaluate_benchmark_strataq(
                     case_state_mib,
                 )
         else:
-            by_mode: OrderedDict[tuple[bool, str], list[dict[str, Any]]] = OrderedDict()
-            for plan_item in case_plans:
-                by_mode.setdefault((plan_item["use_th"], plan_item["eff_reason"]), []).append(plan_item)
+            by_mode = _group_case_plans_for_batch_eval(case_plans)
 
             batches_done = 0
             for (grp_use_th, grp_reason), grp_items in by_mode.items():
@@ -1522,6 +1861,29 @@ def evaluate_benchmark_strataq(
                     sub_meta: list[tuple[int, dict[str, Any], int, float]] = []
                     for plan_item in sub_plans:
                         qb_cache, qt_tok, r_stats, c_ret_kv, c_st_mib, fork_needed = _prepare_case_l1(plan_item)
+                        if v4_bank is not None and float(r_stats.get("cumulative_ledger_mode", 0.0)) > 0.5:
+                            del qb_cache
+                            pred_ld, ttft_ld, mib_ld = generate_with_strataq_cumulative_ledger(
+                                backbone,
+                                tokenizer,
+                                v4_bank,
+                                r_stats.get("_selected_page_ids") or (),
+                                r_stats,
+                                query=plan_item["clean_q"],
+                                input_device=input_device,
+                                eos_token_ids=eos_ids,
+                                dtype=torch.bfloat16,
+                                window_pages=1,
+                                max_new_tokens=max(512, int(plan_item["case_ans_budget"])),
+                                think_budget=int(plan_item["eff_th_budget"]),
+                                query_memory_reminder=_resolve_v4_query_memory_reminder(
+                                    v4_bank,
+                                    category=plan_item["case"].category,
+                                    query_text=plan_item["clean_q"],
+                                ),
+                            )
+                            solved_by_idx[plan_item["orig_idx"]] = (pred_ld, ttft_ld, r_stats, c_ret_kv, mib_ld)
+                            continue
                         batch_specs.append(
                             {
                                 "base_cache": qb_cache,
@@ -1530,21 +1892,30 @@ def evaluate_benchmark_strataq(
                                 "max_new_tokens": plan_item["case_ans_budget"],
                                 "think_budget": plan_item["eff_th_budget"],
                                 "fork_needed": fork_needed,
+                                "query_memory_reminder": _resolve_v4_query_memory_reminder(
+                                    v4_bank,
+                                    category=plan_item["case"].category,
+                                    query_text=plan_item["clean_q"],
+                                ),
                             }
                         )
                         sub_meta.append((plan_item["orig_idx"], r_stats, c_ret_kv, c_st_mib))
 
-                    batch_outs = _generate_batch_with_strataq(
-                        backbone,
-                        tokenizer,
-                        batch_specs,
-                        input_device=input_device,
-                        eos_token_ids=eos_ids,
-                        adapter=(None if v4_bank is not None else adapter),
-                        memory_read=True,
-                        use_thinking=grp_use_th,
-                        reasoning_effort=grp_reason,
-                        query_memory_reminder=(DEFAULT_V4_QUERY_MEMORY_REMINDER if v4_bank is not None else None),
+                    batch_outs = (
+                        _generate_batch_with_strataq(
+                            backbone,
+                            tokenizer,
+                            batch_specs,
+                            input_device=input_device,
+                            eos_token_ids=eos_ids,
+                            adapter=(None if v4_bank is not None else adapter),
+                            memory_read=True,
+                            use_thinking=grp_use_th,
+                            reasoning_effort=grp_reason,
+                            query_memory_reminder=v4_query_reminder,
+                        )
+                        if batch_specs
+                        else []
                     )
                     del batch_specs
                     if v4_bank is not None and torch.cuda.is_available():
@@ -1685,6 +2056,8 @@ def evaluate_benchmark_strataq(
     judge_acc = None
     hallucination_rate = None
     ablation_off_acc = None
+    ablation_off_correct = 0
+    ablation_off_total = 0
     by_cat_judge: dict[str, float] = {}
     if judge is not None and judge_items:
         _log(f"[{bench_name}] Scoring {len(judge_items)} responses with DeepSeekJudge ({judge.model})...")
@@ -1700,7 +2073,9 @@ def evaluate_benchmark_strataq(
         by_cat_judge = {k: round(100.0 * sum(vals) / len(vals), 2) for k, vals in sorted(cat_hits.items())}
         if ablation_items:
             off_v = judge.judge_batch(ablation_items, max_workers=min(judge_workers, len(ablation_items)))
-            ablation_off_acc = round(100.0 * sum(1 for v in off_v if v.correct) / len(off_v), 2)
+            ablation_off_correct = sum(1 for v in off_v if v.correct)
+            ablation_off_total = len(off_v)
+            ablation_off_acc = round(100.0 * ablation_off_correct / ablation_off_total, 2)
 
     det_acc = round(100.0 * sum(1 for r in rows if r["det_contains"]) / len(rows), 2)
     mean_f1 = round(100.0 * sum(r["det_f1"] for r in rows) / len(rows), 2)
@@ -1714,12 +2089,16 @@ def evaluate_benchmark_strataq(
     nb_breakdown = compute_novelbench_breakdown(rows)
     result_payload: dict[str, Any] = {
         "benchmark": bench_name,
+        "conv_shard_index": s_idx,
+        "conv_shard_count": n_shards,
         "num_cases": len(rows),
         "num_conversations": len(grouped),
         "judge_accuracy_pct": judge_acc,
         "judge_non_adversarial_pct": non_adv_judge,
         "judge_hallucination_pct": hallucination_rate,
         "judge_ablation_memory_off_pct": ablation_off_acc,
+        "ablation_off_correct": ablation_off_correct,
+        "ablation_off_total": ablation_off_total,
         "judge_by_category_pct": by_cat_judge,
         "det_contains_pct": det_acc,
         "det_token_f1_pct": mean_f1,
@@ -1731,6 +2110,8 @@ def evaluate_benchmark_strataq(
         "elapsed_s": round(time.monotonic() - t_bench0, 1),
         "cases": rows,
     }
+    if cat_filter_str:
+        result_payload["category_filter"] = cat_filter_str
     if nb_breakdown is not None:
         result_payload["stage1_acc"] = nb_breakdown["stage1_acc"]
         result_payload["stage2_causal_acc"] = nb_breakdown["stage2_causal_acc"]
@@ -2192,8 +2573,29 @@ def main() -> int:
         default=1,
         help="Number of probing questions decoded in parallel per GPU forward batch (e.g. 8 on FP8 G4_96GB, 4 on BF16)",
     )
+    parser.add_argument(
+        "--conv-shard-index",
+        type=int,
+        default=0,
+        help="0-based conversation shard index for deterministic LPT multi-GPU parallel evaluation",
+    )
+    parser.add_argument(
+        "--conv-shard-count",
+        type=int,
+        default=1,
+        help="Total number of LPT conversation shards (1 = disabled, bit-exact single-GPU run)",
+    )
+    parser.add_argument(
+        "--category-filter",
+        default="",
+        help="Optional comma-separated case-insensitive category substrings to evaluate (empty = all categories)",
+    )
     parser.add_argument("--seed", type=int, default=2026)
     args = parser.parse_args()
+    if int(args.conv_shard_count) < 1 or not (0 <= int(args.conv_shard_index) < int(args.conv_shard_count)):
+        parser.error(
+            f"--conv-shard-index ({args.conv_shard_index}) must satisfy 0 <= idx < --conv-shard-count ({args.conv_shard_count})"
+        )
 
     cfg = StrataQConfig.from_json_file(args.config)
     out_dir = Path(args.output_dir)
@@ -2268,10 +2670,14 @@ def main() -> int:
         "recent_full_horizon_tokens": eff_recent_horizon,
         "max_l2_kv_mib": float(args.max_l2_kv_mib),
         "eval_batch_size": max(1, int(args.eval_batch_size)),
+        "conv_shard_index": int(args.conv_shard_index),
+        "conv_shard_count": int(args.conv_shard_count),
         "indexer_budget": eff_idx_budget,
         "thinking_mode": args.thinking_mode,
         "load_stats": load_stats,
     }
+    if str(args.category_filter or "").strip():
+        master["category_filter"] = str(args.category_filter).strip()
 
     if args.mode in ("train", "train_and_eval"):
         assert adapter is not None
@@ -2299,7 +2705,12 @@ def main() -> int:
         eval_drive = None
         existing_remote_evals: dict[str, Any] = {}
         remote_bench_files: dict[str, Any] = {}
-        report_tag = args.report_tag or f"strataq_{cfg.backbone_precision}"
+        default_tag = (
+            f"strataq_{cfg.backbone_precision}_shard{int(args.conv_shard_index)}of{int(args.conv_shard_count)}"
+            if int(args.conv_shard_count) > 1
+            else f"strataq_{cfg.backbone_precision}"
+        )
+        report_tag = args.report_tag or default_tag
         if (args.drive_eval_folder_id or args.drive_benchmarks_folder_id) and Path(args.token_file).is_file():
             try:
                 tok_store = s2.DriveTokenStore(token_file=args.token_file, delete_after_read=False)
@@ -2392,6 +2803,9 @@ def main() -> int:
                 resume_checkpoint_path=partial_p,
                 eval_drive=(eval_drive if args.resume_eval else None),
                 drive_eval_folder_id=(args.drive_eval_folder_id if args.resume_eval else ""),
+                conv_shard_index=int(args.conv_shard_index),
+                conv_shard_count=int(args.conv_shard_count),
+                category_filter=str(args.category_filter),
             )
             cases_p = out_dir / f"cases_{report_tag}__{bname}.json"
             cases_p.write_text(json.dumps(res, indent=2, ensure_ascii=False), encoding="utf-8")

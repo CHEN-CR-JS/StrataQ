@@ -7,7 +7,7 @@
 [![Public Adapter](https://img.shields.io/badge/Public%20Adapter-38.8%20MiB-16a34a.svg)](weights/best_strataq_adapter.safetensors)
 [![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-ccrok%2FStrataQ--Qwen4--35B--A3B-f59e0b.svg)](https://huggingface.co/ccrok/StrataQ-Qwen4-35B-A3B)
 
-**StrataQ** (*Stratified QSA Evolving Tensor Memory*, package `strataq`) equips frozen **`Qwen/Qwen4-35B-A3B`** and **`Qwen/Qwen4-35B-A3B-FP8`** models with multi-million-token, pure-tensor long-term memory. Using only a **`38.77 MiB` (`20.3M`-parameter) QSA adapter** and **`<= 320 MiB` of active GPU L1 state**, StrataQ reaches **`94.0%` on LoCoMo**, **`70.0%` SOTA on `BEAM-10M` (`11.43M` raw tokens)**, and **`93.25%` on `StrataQ-NovelBench-20M`** (up to **`22.89M` tokens in a single document**, `92.41%` Stage-2 causal / `97.30%` irreversible physical constraint) — with zero external RAG database, zero raw text stored in memory pages, and **`11/11` bit-exact zero regression (`0.0%` delta)** on Artificial Analysis general capability suites.
+**StrataQ** (*Stratified QSA Evolving Tensor Memory*, package `strataq`) equips frozen **`Qwen/Qwen4-35B-A3B`** and **`Qwen/Qwen4-35B-A3B-FP8`** models with multi-million-token, pure-tensor long-term memory. Using only a **`38.77 MiB` (`20.3M`-parameter) QSA adapter** and **`<= 320 MiB` of active GPU L1 state**, StrataQ reaches **`94.0%` on LoCoMo** (`90.0%` evolving), **`70.0%` SOTA on `BEAM-10M` (`11.43M` raw tokens)**, **`100.0%` (`12/12`) on interleaved Pure-Tensor Cumulative Temporal Ledgers (`805.6K` tokens / `40` `±` events)**, and **`93.45%` across `3,328` probing questions on `StrataQ-NovelBench-20M v2`** (`40` bilingual books up to **`22.89M` tokens in a single document**, plus **`94.01%`** on the `384`-case / **`91.99%`** on the `1,984`-case 5-book zero-prior holdout with **`80.99%` identity & alias evolution**) — with zero external RAG database, zero raw text stored in memory pages, and **`11/11` bit-exact zero regression (`0.0%` delta)** on Artificial Analysis general capability suites.
 
 > **⚠️ AI-Built Project Disclaimer / 免责声明与勘误邀请**
 > - **English**: Almost the entire architecture evolution, implementation, training, and evaluation workflow of this project was autonomously built by **AI (Gemini 4 / Antigravity)**. No guarantee is made that every benchmark figure or piece of internal logic is 100% bug-free. Community audits, bug reports, and pull requests via GitHub Issues / PRs are warmly welcomed!
@@ -54,37 +54,40 @@ Evaluated on **`Qwen/Qwen4-35B-A3B`** (`FP8` and `BF16`, `NVIDIA RTX PRO 6000 Bl
 
 | Benchmark | Context Scale | StrataQ Verbatim (`FP8`) | StrataQ Evolving (`FP8`) | StrataQ Verbatim (`BF16`) | Published External Baselines |
 |---|---:|---:|---:|---:|---|
-| **LoCoMo** | ~25K tok | **`94.0%`** | `87.5%` | **`94.0%`** | Hindsight `92.0%` · Honcho `89.9%` · MemOS `88.83%` · OpenViking `82.86%` |
+| **LoCoMo** | ~25K tok | **`94.0%`** | **`90.0%`** | **`94.0%`** | Hindsight `92.0%` · Honcho `89.9%` · MemOS `88.83%` · OpenViking `82.86%` |
 | **PersonaMem-v2** | ~34K tok | **`72.0%`** | `70.0%` | **`68.0%`** | MemOS `40.58%` |
-| **HaluMem** | ~195K tok | **`94.0%`** | `87.5%` | **`90.0%`** | MemOS `80.91%` |
-| **LongMemEval-S** | ~115K tok | `84.0%` | **`87.5%`** | **`90.0%`** *(2% hallu.)* | Hindsight-20B `83.6%` · Hindsight-120B `89.0%` · MemOS `89.2%` |
+| **HaluMem** | ~195K tok | **`94.0%`** | **`90.0%`** | **`90.0%`** | MemOS `80.91%` |
+| **LongMemEval-S** | ~115K tok | `84.0%` | **`87.5%`** *(`n=40`: `85.0%`)* | **`90.0%`** *(2% hallu.)* | Hindsight-20B `83.6%` · Hindsight-120B `89.0%` · MemOS `89.2%` |
 | **BEAM (100K / 500K)** | 100K–500K tok | `60.0%` | `60.0%` | **`66.0%`** *(100K: `75.0%`)* | MemOS `56.75%` · Hindsight-500K `71.1%` · Hindsight-100K `75.0%` |
 | **BEAM-1M** | 1.02M tok | `46.0%` | — | **`60.0%`** | MemOS `56.75%` · Hindsight-1M `73.9%` |
 | **`BEAM-10M`** | **11.43M tok** | **`70.0%`** *(`247.56 ms` TTFT)* | **`70.0%`** *(`pro` `524K`)* | **`70.0%`** *(`349.03 ms` TTFT)* | **#1 Hindsight `64.1%` (`+5.9%`)** · **MemOS `56.75%` (`+13.25%`)** |
+| **Cumulative Temporal Ledger** | **39K–805.6K tok** *(40 `±` events)* | — | **`100.0%`** *(`12/12`, `81 ms` TTFT)* | — | Interleaved haystack `±` transfers + future promises (`mem_off = 0.0%`) |
 
-> On `BEAM-10M` (`11.43M` raw tokens, 20 stratified cases), `FP8` (both `verbatim` and `evolving` `pro` `524K`) and `BF16` StrataQ all achieve **`70.0%`** within **`313.59 MiB` (`<= 320 MiB`)** active GPU L1 state, while `memory_read=False` scores **`0.0%`**.
+> On `BEAM-10M` (`11.43M` raw tokens, 20 stratified cases), `FP8` (both `verbatim` and `evolving` `pro` `524K`) and `BF16` StrataQ all achieve **`70.0%`** within **`313.59 MiB` (`<= 320 MiB`)** active GPU L1 state, while `memory_read=False` scores **`0.0%`**. On the interleaved **Pure-Tensor Cumulative Temporal Ledger** stress suite (`scripts/eval_cumulative_ledger_stress.py`, up to `805.6K` tokens / `849` L2 pages with `40` scattered `±` transfers, future-promised horizons, and cross-currency abstention traps), StrataQ scores **`12/12 = 100.0%`** within `27.47 MiB` peak active GPU L1 (`0` thinned ledger pages under `lifecycle="evolving"`).
 
-### 2. `StrataQ-NovelBench-20M` — Ultra-Long Causal Memory Benchmarks (Up to `22.89M` Single-Document Tokens)
+### 2. `StrataQ-NovelBench-20M` (v1 & Multi-Thousand-Question v2) — Ultra-Long Causal Memory (Up to `22.89M` Single-Document Tokens)
 
-Measured live on **`NVIDIA RTX PRO 6000 Blackwell (96 GB VRAM)`**, **`Qwen/Qwen4-35B-A3B-FP8`**, `lifecycle="evolving"` (`recent_full_horizon=524K`, `L1 <= 320 MiB`, `batch=5`) across two complementary full-length novel suites:
+Measured live on **`NVIDIA RTX PRO 6000 Blackwell (96 GB VRAM)`**, **`Qwen/Qwen4-35B-A3B-FP8`**, `lifecycle="evolving"` (`recent_full_horizon=524K`, `L1 <= 320 MiB`) across both the `v1` suites and the expanded **`5,312`-question `v2`** full-length novel suites:
 
-| Suite | Corpus Scale (Max Single Doc) | Cases (S1 / S2) | Overall Judge | Stage-1 Recall | Stage-2 Causal | Irreversible Constraint | Hallucination | Mean TTFT | Max GPU L1 | `memory_read=False` |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`StrataQ-NovelBench-20M`** *(Open Bilingual ZH/EN, 14 Books incl. 22M ZH & EN Epics)* | **`45.57M` tok** (**`22.89M` tok**) | **`415`** (`257` / `158`) | **`93.25%`** | **`93.77%`** | **`92.41%`** | **`97.30%`** | **`4.34%`** | **`236.4 ms`** | **`313.59 MiB`** | `60.0%` *(classic prior)* |
-| **5-Book Chinese Web-Fiction Zero-Prior Holdout** | **`14.26M` tok** (`4.14M` tok) | **`384`** (`258` / `126`) | **`89.58%`** | **`93.80%`** | **`80.95%`** | **`90.32%`** | `7.03%` | `262.9 ms` | **`313.59 MiB`** | **`0.0%`** *(zero prior)* |
+| Suite | Corpus Scale (Max Single Doc) | Cases (S1 / S2) | Overall Judge | Stage-1 Recall | Stage-2 Causal | Irreversible Constraint | Alias Evolution | Hallucination | Mean TTFT | Max GPU L1 | `memory_read=False` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`StrataQ-NovelBench-20M v2`** *(Open Bilingual ZH/EN, 40 Books incl. 22M ZH & EN Epics)* | **`100M+` chars/words** (**`22.89M` tok**) | **`3,328`** (`2,254` / `1,074`) | **`93.45%`** | **`95.16%`** | **`89.85%`** | **`92.24%`** | **`89.64%`** | **`4.03%`** | **`121.3 ms`** | **`313.59 MiB`** | `26.7%` *(classic prior)* |
+| **`StrataQ-NovelBench-20M v1`** *(Open Bilingual ZH/EN, 14 Books incl. 22M Epics)* | **`45.57M` tok** (**`22.89M` tok**) | **`415`** (`257` / `158`) | **`93.25%`** | **`93.77%`** | **`92.41%`** | **`97.30%`** | **`95.45%`** | **`4.34%`** | `236.4 ms` | **`313.59 MiB`** | `60.0%` *(classic prior)* |
+| **5-Book Chinese Web-Fiction Zero-Prior Holdout (`v1`)** | **`14.26M` tok** (`4.14M` tok) | **`384`** (`258` / `126`) | **`94.01%`** | **`97.67%`** | **`86.51%`** | **`93.55%`** | `62.50%` | **`5.47%`** | **`129.9 ms`** | **`313.57 MiB`** | **`0.0%`** *(zero prior)* |
+| **5-Book Chinese Web-Fiction Zero-Prior Holdout (`v2` Expanded)** | **`14.26M` tok** (`4.14M` tok) | **`1,984`** (`1,327` / `657`) | **`91.99%`** | **`94.88%`** | **`86.15%`** | **`93.38%`** | **`80.99%`** | **`6.20%`** | **`119.7 ms`** | **`313.59 MiB`** | **`0.0%`** *(zero prior)* |
 
-**Stage-2 Ultra-Hard Causal Breakdown across All 6 Categories (`FP8`, `evolving`)**:
+**Stage-2 Ultra-Hard Causal Breakdown across All 6 Categories (`FP8`, `evolving`, Expanded `v2` Suites)**:
 
-| Stage-2 Causal Category | `StrataQ-NovelBench-20M` (`158` S2 cases) | 5-Book Zero-Prior Holdout (`126` S2 cases) |
-|---|---:|---:|
-| `irreversible_physical_constraint` *(Flagship)* | **`97.30%`** (`37`) | **`90.32%`** (`31`) |
-| `adversarial_abstention_trap` | **`100.00%`** (`23`) | **`93.33%`** (`15`) |
-| `epistemic_asymmetry_and_secrets` | **`96.67%`** (`30`) | **`83.87%`** (`31`) |
-| `identity_and_alias_evolution` | **`95.45%`** (`22`) | `50.00%` (`16`) |
-| `temporal_spatial_invariant` | **`90.48%`** (`21`) | **`86.67%`** (`15`) |
-| `cross_million_causal_chain` | **`72.00%`** (`25`) | **`72.22%`** (`18`) |
+| Stage-2 Causal Category | `StrataQ-NovelBench-20M v2` (`1,074` S2 cases) | 5-Book Zero-Prior Holdout `v2` (`657` S2 cases) | 5-Book Holdout `v1` (`126` S2 cases) |
+|---|---:|---:|---:|
+| `irreversible_physical_constraint` *(Flagship)* | **`92.24%`** (`219`) | **`93.38%`** (`136`) | **`93.55%`** (`31`) |
+| `adversarial_abstention_trap` | **`99.49%`** (`195`) | **`94.44%`** (`90`) | **`86.67%`** (`15`) |
+| `epistemic_asymmetry_and_secrets` | **`94.74%`** (`152`) | **`90.57%`** (`106`) | **`93.55%`** (`31`) |
+| `identity_and_alias_evolution` | **`89.64%`** (`193`) | **`80.99%`** (`142`) | `62.50%` (`16`) |
+| `temporal_spatial_invariant` | **`81.29%`** (`155`) | **`78.89%`** (`90`) | **`80.00%`** (`15`) |
+| `cross_million_causal_chain` | **`78.75%`** (`160`) | **`77.42%`** (`93`) | **`88.89%`** (`18`) |
 
-> **22.89M-Token Single-Document Proof & Zero-Leakage Validation**: On the continuous **`22,888,432`-token** single-document epic (`12,728` pure-tensor L2 pages), active GPU L1 remained bounded at **`313.59 MiB <= 320 MiB`** (`236.4 ms` mean TTFT) while Stage-A + Stage-B evolving consolidation freed **`6.26 GiB`** (`5,148.3 MiB` Stage A + `1,107.9 MiB` Stage B across `559` thinned pages and `8` pure-tensor `Changelog` pages). On the 5-book Chinese web-fiction zero-prior holdout, `memory_read=False` scores **`0.0%`**, confirming 100% pure-tensor memory attribution with zero pretraining leakage.
+> **22.89M-Token Single-Document Proof & Zero-Leakage Validation**: On the continuous **`22,888,432`-token** single-document epic (`10,247–12,728` pure-tensor L2 pages), active GPU L1 remained bounded at **`313.59 MiB <= 320 MiB`** (`121.3 ms` batched mean TTFT) while Stage-A + Stage-B evolving consolidation freed **`6.01–6.26 GiB`** of Host RAM (`787` thinned pages and `8` pure-tensor `Changelog` pages). On both the `384`-case (`94.01%`) and `1,984`-case (`91.99%`, `80.99%` `identity_and_alias_evolution`) 5-book Chinese web-fiction zero-prior holdouts, `memory_read=False` scores **`0.0%`**, confirming 100% pure-tensor memory attribution with zero pretraining leakage.
 
 ### 3. GPU L1 Budget vs. Context Window Sweep (Sweep A — `BEAM-10M`)
 
@@ -227,6 +230,8 @@ python scripts/serve_strataq_openai.py \
   --api-key-file /tmp/strataq_api.key \
   --memory-lifecycle evolving \
   --memory-profile auto \
+  --memory-bank-path ./strataq_l2_bank.safetensors \
+  --memory-bank-compact-int2 \
   --host 0.0.0.0 --port 8000
 ```
 
@@ -261,6 +266,18 @@ reply = post("/v1/chat/completions", {
     "messages": [{"role": "user", "content": "What is my cat's name and where is my workspace?"}],
 })
 print(reply["choices"][0]["message"]["content"])
+```
+
+#### Cross-Machine L2 Pure-Tensor Memory Persistence & Migration (`strataq-memory-v4-l2bank`)
+
+- **Server Auto-Load / Auto-Save & HTTP Routes**: Passing `--memory-bank-path ./strataq_l2_bank.safetensors` auto-loads an existing pure-tensor L2 bank on startup and auto-saves after `/v1/memory/append`, `/v1/memory/consolidate`, and clean shutdown (add `--memory-bank-compact-int2` for ~2× smaller portable 2-bit disk files; trigger on-demand snapshots via Bearer-protected `POST /v1/memory/save` and `POST /v1/memory/load`).
+- **Python API** (stores strictly numeric tensors — zero `.text` / `.token_ids`, zero duplicate flat-routing index on disk, automatically rebuilt on load):
+
+```python
+from strataq import load_strataq_l2_bank, save_strataq_l2_bank
+
+save_strataq_l2_bank("l2_bank.safetensors", bank, compact_int2=True)  # ~2x smaller portable file without mutating in-memory bank
+restored_bank = load_strataq_l2_bank("l2_bank.safetensors")           # auto-rebuilds flat routing index on load
 ```
 
 ---
